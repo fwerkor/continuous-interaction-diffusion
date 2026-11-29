@@ -5754,7 +5754,7 @@ def test_streaming_replay_cache_cannot_alias_recycled_object_address(monkeypatch
     assert tensorizer._teacher_runtime_replay(short)[0] is short_replay
     transition = tensorizer._teacher_runtime_transition(long, 1)
     assert all(target.step == 2 for target in transition.target)
-    assert tensorizer._teacher_runtime_replay_cache[0] is long
+    assert tensorizer._teacher_runtime_replay_cache[42][0] is long
     assert tensorizer._teacher_runtime_replay(short)[0] is not short_replay
 
 
@@ -5773,4 +5773,16 @@ def test_streaming_argument_catalog_cannot_alias_recycled_object_address(monkeyp
     second_catalog = tensorizer._runtime_argument_catalog(second)
     assert second_catalog is not first_catalog
     assert {candidate.value for candidate in second_catalog.arguments} == {"timeout", "staging"}
-    assert tensorizer._runtime_argument_catalog_cache[0] is second
+    assert tensorizer._runtime_argument_catalog_cache[42][0] is second
+
+
+def test_replay_cache_retains_microbatch_and_is_bounded() -> None:
+    tensorizer = ILLaDATrajectoryTensorizer(make_adapter(), TinyTokenizer())
+    tensorizer._trajectory_cache_size = 8
+    examples = [replace(make_rollout_trajectory(), example_id=str(i)) for i in range(9)]
+    initial = [tensorizer._teacher_runtime_replay(e)[0] for e in examples[:8]]
+    for e, replay in zip(examples[:8], initial, strict=True):
+        assert tensorizer._teacher_runtime_replay(e)[0] is replay
+    tensorizer._teacher_runtime_replay(examples[8])
+    assert len(tensorizer._teacher_runtime_replay_cache) == 8
+    assert tensorizer._teacher_runtime_replay(examples[0])[0] is not initial[0]

@@ -6,6 +6,7 @@ import json
 import math
 import os
 import random
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
@@ -3761,12 +3762,31 @@ class ILLaDATrajectoryTensorizer:
                 eos_id=adapter.eos_token_id,
             ) if adapter.config.backbone_protocol == "lfm-native" else None
         )
-        self._runtime_argument_catalog_cache: (
-            tuple[TrajectoryExample, ClosedWorldMaterializationCatalog] | None
-        ) = None
-        self._teacher_runtime_replay_cache: (
-            tuple[TrajectoryExample, dict[int, _TeacherRuntimeTransition], dict[str, str]] | None
-        ) = None
+        # Offset-major rollout revisits every example in the microbatch. Keep
+        # a bounded working set, with strong references to prevent id reuse.
+        self._runtime_argument_catalog_cache: OrderedDict[int, tuple[
+            TrajectoryExample, ClosedWorldMaterializationCatalog
+        ]] = OrderedDict()
+        self._teacher_runtime_replay_cache: OrderedDict[int, tuple[
+            TrajectoryExample, dict[int, _TeacherRuntimeTransition], dict[str, str]
+        ]] = OrderedDict()
+        self._trajectory_cache_size = 32
+
+    def _remember_trajectory(self, cache: OrderedDict, example: TrajectoryExample, *values):
+        key = id(example)
+        cache[key] = (example, *values)
+        cache.move_to_end(key)
+        while len(cache) > self._trajectory_cache_size:
+            cache.popitem(last=False)
+
+    @staticmethod
+    def _cached_trajectory(cache: OrderedDict, example: TrajectoryExample):
+        key = id(example)
+        cached = cache.get(key)
+        if cached is not None and cached[0] is example:
+            cache.move_to_end(key)
+            return cached
+        return None
 
     def tensorize(
         self,
@@ -3834,14 +3854,39 @@ class ILLaDATrajectoryTensorizer:
         lifecycle_order = MODELED_LIFECYCLES
 
         if rollout_state is None:
-            for cell in current:
-                thought_semantic[0, cell.slot] = current_vectors[cell.cell_id]
-                occupancy[0, cell.slot, 0] = 1.0
-                uncertainty[0, cell.slot, 0] = cell.uncertainty
-                state_noise[0, cell.slot, 0] = cell.noise
-                lifecycle_features[0, cell.slot, lifecycle_order.index(cell.lifecycle)] = 1.0
-                for role_index, role in enumerate(role_order):
-                    role_features[0, cell.slot, role_index] = cell.roles.get(role, 0.0)
+            if device.type == "cuda" and current:
+                slots = torch.tensor([cell.slot for cell in current], device=device)
+                thought_semantic[0].index_copy_(
+                    0, slots, torch.stack([current_vectors[cell.cell_id] for cell in current])
+                )
+                # Host construction keeps all scalar writes off the CUDA launch path.
+                controls = torch.zeros((capacity, len(role_order) + len(lifecycle_order) + 3),
+                                       dtype=dtype)
+                controls[:, -2:] = 1.0
+                for cell in current:
+                    controls[cell.slot, :len(role_order)] = torch.tensor(
+                        [cell.roles.get(role, 0.0) for role in role_order], dtype=dtype
+                    )
+                    lifecycle_index = len(role_order) + lifecycle_order.index(cell.lifecycle)
+                    controls[cell.slot, lifecycle_index] = 1.0
+                    controls[cell.slot, -3:] = torch.tensor(
+                        [1.0, cell.uncertainty, cell.noise], dtype=dtype
+                    )
+                controls = controls.to(device)
+                role_features.copy_(controls[None, :, :len(role_order)])
+                lifecycle_features.copy_(controls[None, :, len(role_order):-3])
+                occupancy.copy_(controls[None, :, -3:-2])
+                uncertainty.copy_(controls[None, :, -2:-1])
+                state_noise.copy_(controls[None, :, -1:])
+            else:
+                for cell in current:
+                    thought_semantic[0, cell.slot] = current_vectors[cell.cell_id]
+                    occupancy[0, cell.slot, 0] = 1.0
+                    uncertainty[0, cell.slot, 0] = cell.uncertainty
+                    state_noise[0, cell.slot, 0] = cell.noise
+                    lifecycle_features[0, cell.slot, lifecycle_order.index(cell.lifecycle)] = 1.0
+                    for role_index, role in enumerate(role_order):
+                        role_features[0, cell.slot, role_index] = cell.roles.get(role, 0.0)
             input_runtime_cell_ids = transition.input_runtime_cell_ids
             input_next_cell_serial = transition.input_next_cell_serial
             input_retired_at = transition.input_retired_at
@@ -4796,8 +4841,8 @@ class ILLaDATrajectoryTensorizer:
     def _runtime_argument_catalog(
         self, example: TrajectoryExample
     ) -> ClosedWorldMaterializationCatalog:
-        cached = self._runtime_argument_catalog_cache
-        if cached is not None and cached[0] is example:
+        cached = self._cached_trajectory(self._runtime_argument_catalog_cache, example)
+        if cached is not None:
             return cached[1]
         arguments: list[ArgumentCandidate] = []
         seen: set[tuple[str, str, str]] = set()
@@ -4817,11 +4862,7 @@ class ILLaDATrajectoryTensorizer:
                     )
                 )
         catalog = ClosedWorldMaterializationCatalog(arguments=tuple(arguments))
-        # Keep exactly one strong reference per cache. Streaming JSONL materialization
-        # releases trajectory objects between microbatches, so an integer id alone
-        # could identify an unrelated new object after CPython reuses its address.
-        # Object identity retains the cache benefit without unbounded dataset retention.
-        self._runtime_argument_catalog_cache = (example, catalog)
+        self._remember_trajectory(self._runtime_argument_catalog_cache, example, catalog)
         return catalog
 
     @staticmethod
@@ -5247,21 +5288,24 @@ class ILLaDATrajectoryTensorizer:
             # like a valid asynchronous equilibrium.
             waiting_equilibrium = bool(waiting_cells)
 
+        label_device = torch.device("cpu") if device.type == "cuda" else device
         thought_target = torch.zeros((1, n, self.adapter.d_model), device=device, dtype=dtype)
-        thought_mask = torch.zeros((1, n), device=device, dtype=torch.bool)
+        thought_mask = torch.zeros((1, n), device=label_device, dtype=torch.bool)
         convergence_targets = torch.tensor(
             [float(target_step == final_step or waiting_equilibrium)],
-            device=device,
+            device=label_device,
             dtype=dtype,
         )
-        allocation_targets = torch.zeros((1, n), device=device, dtype=dtype)
+        allocation_targets = torch.zeros((1, n), device=label_device, dtype=dtype)
         allocation_mask = ~input_occupancy.squeeze(-1).bool()
-        role_targets = torch.zeros((1, n, c.num_roles), device=device, dtype=dtype)
-        uncertainty = torch.ones((1, n, 1), device=device, dtype=dtype)
-        noise_delta = torch.zeros((1, n, 1), device=device, dtype=dtype)
-        lifecycle = torch.full((1, n), -100, device=device, dtype=torch.long)
-        need_targets = torch.zeros((1, n, c.max_need_slots), device=device, dtype=dtype)
-        source_targets = torch.full((1, n, c.max_need_slots), -100, device=device, dtype=torch.long)
+        role_targets = torch.zeros((1, n, c.num_roles), device=label_device, dtype=dtype)
+        uncertainty = torch.ones((1, n, 1), device=label_device, dtype=dtype)
+        noise_delta = torch.zeros((1, n, 1), device=label_device, dtype=dtype)
+        lifecycle = torch.full((1, n), -100, device=label_device, dtype=torch.long)
+        need_targets = torch.zeros((1, n, c.max_need_slots), device=label_device, dtype=dtype)
+        source_targets = torch.full(
+            (1, n, c.max_need_slots), -100, device=label_device, dtype=torch.long
+        )
         need_target_cell_targets = torch.zeros(
             (1, n, c.max_need_slots, n), device=device, dtype=dtype
         )
@@ -5275,17 +5319,17 @@ class ILLaDATrajectoryTensorizer:
         need_target_display_mask = torch.zeros(
             (1, n, c.max_need_slots, display_width), device=device, dtype=torch.bool
         )
-        revision_targets = torch.full((1, n), -100, device=device, dtype=torch.long)
+        revision_targets = torch.full((1, n), -100, device=label_device, dtype=torch.long)
         refresh_targets = torch.full(
-            (1, n, c.max_need_slots), -100, device=device, dtype=torch.long
+            (1, n, c.max_need_slots), -100, device=label_device, dtype=torch.long
         )
 
         argument_presence_targets = torch.zeros(
-            (1, n, c.max_need_slots, c.max_argument_slots), device=device, dtype=dtype
+            (1, n, c.max_need_slots, c.max_argument_slots), device=label_device, dtype=dtype
         )
         argument_presence_mask = torch.zeros(
             (1, n, c.max_need_slots, c.max_argument_slots),
-            device=device,
+            device=label_device,
             dtype=torch.bool,
         )
         argument_embeddings = torch.zeros(
@@ -5295,34 +5339,38 @@ class ILLaDATrajectoryTensorizer:
         )
         argument_mask = torch.zeros(
             (1, n, c.max_need_slots, c.max_argument_slots),
-            device=device,
+            device=label_device,
             dtype=torch.bool,
         )
         anchor_presence_targets = torch.zeros(
-            (1, n, c.max_anchor_slots), device=device, dtype=dtype
+            (1, n, c.max_anchor_slots), device=label_device, dtype=dtype
         )
         anchor_presence_mask = torch.zeros(
-            (1, n, c.max_anchor_slots), device=device, dtype=torch.bool
+            (1, n, c.max_anchor_slots), device=label_device, dtype=torch.bool
         )
         anchor_kind_targets = torch.full(
-            (1, n, c.max_anchor_slots), -100, device=device, dtype=torch.long
+            (1, n, c.max_anchor_slots), -100, device=label_device, dtype=torch.long
         )
         anchor_embeddings = torch.zeros(
             (1, n, c.max_anchor_slots, self.adapter.d_model), device=device, dtype=dtype
         )
-        anchor_mask = torch.zeros((1, n, c.max_anchor_slots), device=device, dtype=torch.bool)
-        link_presence_targets = torch.zeros((1, n, c.max_link_slots), device=device, dtype=dtype)
-        link_presence_mask = torch.zeros((1, n, c.max_link_slots), device=device, dtype=torch.bool)
+        anchor_mask = torch.zeros((1, n, c.max_anchor_slots), device=label_device, dtype=torch.bool)
+        link_presence_targets = torch.zeros(
+            (1, n, c.max_link_slots), device=label_device, dtype=dtype
+        )
+        link_presence_mask = torch.zeros(
+            (1, n, c.max_link_slots), device=label_device, dtype=torch.bool
+        )
         link_relation_targets = torch.full(
-            (1, n, c.max_link_slots), -100, device=device, dtype=torch.long
+            (1, n, c.max_link_slots), -100, device=label_device, dtype=torch.long
         )
         link_target_kind_targets = torch.full(
-            (1, n, c.max_link_slots), -100, device=device, dtype=torch.long
+            (1, n, c.max_link_slots), -100, device=label_device, dtype=torch.long
         )
         link_target_embeddings = torch.zeros(
             (1, n, c.max_link_slots, self.adapter.d_model), device=device, dtype=dtype
         )
-        link_mask = torch.zeros((1, n, c.max_link_slots), device=device, dtype=torch.bool)
+        link_mask = torch.zeros((1, n, c.max_link_slots), device=label_device, dtype=torch.bool)
 
         allocation_target_slots: list[int] = []
         for cell_id, target in target_by_id.items():
@@ -5417,6 +5465,7 @@ class ILLaDATrajectoryTensorizer:
                 # retire the extra occupied cell rather than silently carrying it forever.
                 lifecycle[0, slot] = retired_index
 
+        routed_thought_mask = thought_mask[0].to(device=device) | input_occupancy[0, :, 0].bool()
         source_names = tuple(str(item.get("name", "")) for item in example.source_descriptors)
         binding_slots = self._binding_slot_schedule(example)
         bindings = tuple(
@@ -5447,7 +5496,7 @@ class ILLaDATrajectoryTensorizer:
             source_targets[0, slot, need_slot] = source_index
             refresh_targets[0, slot, need_slot] = freshness_order.index(binding.freshness)
             need_target_cell_mask[0, slot, need_slot] = (
-                thought_mask[0] | input_occupancy[0, :, 0].bool()
+                routed_thought_mask
             )
             need_target_cell_targets[0, slot, need_slot, slot] = 1.0
             for cell_ref in binding.target_cells:
@@ -5523,6 +5572,74 @@ class ILLaDATrajectoryTensorizer:
                         _object_text(link.target), detach=True
                     )
                 link_mask[0, slot, index] = True
+
+        # Pack scalar targets by dtype: at most three H2D transfers instead of
+        # one synchronous copy per field. Keep the original per-field shapes.
+        scalar_labels = (
+            thought_mask,
+            convergence_targets,
+            allocation_targets,
+            role_targets,
+            uncertainty,
+            noise_delta,
+            lifecycle,
+            need_targets,
+            source_targets,
+            argument_presence_targets,
+            argument_presence_mask,
+            argument_mask,
+            revision_targets,
+            refresh_targets,
+            anchor_presence_targets,
+            anchor_presence_mask,
+            anchor_kind_targets,
+            anchor_mask,
+            link_presence_targets,
+            link_presence_mask,
+            link_relation_targets,
+            link_target_kind_targets,
+            link_mask,
+        )
+        if label_device != device:
+            by_dtype: dict[torch.dtype, list[int]] = {}
+            for index, tensor in enumerate(scalar_labels):
+                by_dtype.setdefault(tensor.dtype, []).append(index)
+            transferred = list(scalar_labels)
+            for indices in by_dtype.values():
+                packed = torch.cat(tuple(scalar_labels[i].reshape(-1) for i in indices))
+                packed = packed.to(device=device, non_blocking=True)
+                offset = 0
+                for index in indices:
+                    original = scalar_labels[index]
+                    end = offset + original.numel()
+                    transferred[index] = packed[offset:end].view(original.shape)
+                    offset = end
+            scalar_labels = tuple(transferred)
+        (
+            thought_mask,
+            convergence_targets,
+            allocation_targets,
+            role_targets,
+            uncertainty,
+            noise_delta,
+            lifecycle,
+            need_targets,
+            source_targets,
+            argument_presence_targets,
+            argument_presence_mask,
+            argument_mask,
+            revision_targets,
+            refresh_targets,
+            anchor_presence_targets,
+            anchor_presence_mask,
+            anchor_kind_targets,
+            anchor_mask,
+            link_presence_targets,
+            link_presence_mask,
+            link_relation_targets,
+            link_target_kind_targets,
+            link_mask,
+        ) = scalar_labels
 
         return CIDTargets(
             thought_semantic=thought_target,
@@ -5748,8 +5865,8 @@ class ILLaDATrajectoryTensorizer:
     ) -> tuple[dict[int, _TeacherRuntimeTransition], dict[str, str]]:
         # The current example must stay alive while its replay is cached.
         # An integer id is unsafe with streaming microbatch materialization.
-        cached = self._teacher_runtime_replay_cache
-        if cached is not None and cached[0] is example:
+        cached = self._cached_trajectory(self._teacher_runtime_replay_cache, example)
+        if cached is not None:
             return cached[1], cached[2]
 
         capacity = self._trajectory_thought_capacity(example)
@@ -5882,7 +5999,9 @@ class ILLaDATrajectoryTensorizer:
                 runtime_ids_by_teacher=dict(runtime_ids),
             )
 
-        self._teacher_runtime_replay_cache = (example, transitions, runtime_ids)
+        self._remember_trajectory(
+            self._teacher_runtime_replay_cache, example, transitions, runtime_ids
+        )
         return transitions, runtime_ids
 
     @staticmethod
