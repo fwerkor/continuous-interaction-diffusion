@@ -3851,28 +3851,27 @@ class ILLaDATrajectoryTensorizer:
             input_retired_at = rollout_state.retired_at
 
         if language_only and self.adapter.config.backbone_protocol == "lfm-native":
-            # Preserve fluent expression *with an occupied Thought*, as runtime
-            # usually has one. A neutral SFT sample would instead use the
-            # frozen backbone exactly and give zero gradient to the Display
-            # correction branch. This input-only reasoning context carries
-            # no answer text and has no TCT/Thought supervision.
-            plans = (
-                "Plan: identify what the user is asking and respond clearly.",
-                "Plan: follow the requested format and explain relevant details.",
-                "Plan: use the information in the question and avoid unsupported claims.",
-                "Plan: produce a coherent, useful response to the current request.",
-            )
-            plan_index = int(hashlib.sha256(example.example_id.encode()).hexdigest()[:8], 16)
-            plan = plans[plan_index % len(plans)]
-            thought_semantic[0, 0] = self.text_encoder.encode_one(
-                plan + "\nRequest: " + example.prompt[:256],
-                detach=True,
-            ).to(device=device, dtype=dtype)
-            occupancy[0, 0, 0] = 1.0
-            state_noise[0, 0, 0] = 0.0
-            uncertainty[0, 0, 0] = 0.0
-            lifecycle_features[0, 0, lifecycle_order.index(CellLifecycle.STABLE)] = 1.0
-            role_features[0, 0, role_order.index(CognitiveRole.PLAN)] = 1.0
+            # The frozen native path needs an occupied context for Display CE
+            # to reach its conditional correction. Use request-only semantic
+            # inputs, varying state geometry without inventing factual Thought.
+            digest = hashlib.sha256(example.example_id.encode()).digest()
+            request = example.prompt.strip()
+            contexts = [(request[:384], CognitiveRole.PLAN)]
+            if capacity > 1 and len(request) > 384 and digest[0] % 2:
+                contexts.append((request[-384:], CognitiveRole.CONSTRAINT))
+            for slot, (context, role) in enumerate(contexts):
+                thought_semantic[0, slot] = self.text_encoder.encode_one(
+                    context, detach=True,
+                ).to(device=device, dtype=dtype)
+                occupancy[0, slot, 0] = 1.0
+                active = digest[slot + 1] % 2 == 0
+                lifecycle = CellLifecycle.ACTIVE if active else CellLifecycle.STABLE
+                state_noise[0, slot, 0] = (
+                    (digest[slot + 3] % 4) * 0.04 if active else 0.0
+                )
+                uncertainty[0, slot, 0] = 0.05 + (digest[slot + 5] % 6) * 0.05
+                lifecycle_features[0, slot, lifecycle_order.index(lifecycle)] = 1.0
+                role_features[0, slot, role_order.index(role)] = 1.0
 
         if self.scheduler.display_initialization == "preallocated" and rollout_state is None:
             # Quantize teacher corruption to the noise levels actually visited
@@ -3978,6 +3977,22 @@ class ILLaDATrajectoryTensorizer:
             self._encode_display_text(native_full_text + "\n[/Answer]")
             if native_full_text is not None else None
         )
+        alternative = None
+        if native_full_ids is not None and rollout_state is None and source_step >= 0:
+            pair_replies = example.metadata.get("native_counterfactual_by_step", {})
+            if not isinstance(pair_replies, dict):
+                raise ValueError("native_counterfactual_by_step must be a mapping")
+            paired_text = pair_replies.get(str(supervision_step))
+            if paired_text is not None:
+                if (
+                    not isinstance(paired_text, str)
+                    or not paired_text.strip()
+                    or DISPLAY_UNKNOWN_MARKER in paired_text
+                    or "[/Answer]" in paired_text
+                    or paired_text.strip() == native_full_text.strip()
+                ):
+                    raise ValueError("invalid native counterfactual reference")
+                alternative = self._encode_display_text(paired_text + "\n[/Answer]")
         realized_tokens = target_text_ids.shape[1]
         source_display = None
         source_text_ids = None
@@ -3999,6 +4014,10 @@ class ILLaDATrajectoryTensorizer:
         if native_full_ids is not None:
             required_display_tokens = max(
                 required_display_tokens, int(native_full_ids.shape[1]) + 1
+            )
+        if alternative is not None:
+            required_display_tokens = max(
+                required_display_tokens, int(alternative.shape[1]) + 1
             )
         if source_text_ids is not None:
             required_display_tokens = max(
@@ -4212,20 +4231,6 @@ class ILLaDATrajectoryTensorizer:
                     and (language_only or source_step >= 0)
                     and not prior_visible
                 ):
-                    alternative = None
-                    pair_replies = example.metadata.get("native_counterfactual_by_step", {})
-                    if not isinstance(pair_replies, dict):
-                        raise ValueError("native_counterfactual_by_step must be a mapping")
-                    paired_text = pair_replies.get(str(supervision_step))
-                    if paired_text is not None:
-                        if (
-                            not isinstance(paired_text, str)
-                            or not paired_text.strip()
-                            or DISPLAY_UNKNOWN_MARKER in paired_text
-                            or "[/Answer]" in paired_text
-                        ):
-                            raise ValueError("invalid native counterfactual reference")
-                        alternative = self._encode_display_text(paired_text + "\n[/Answer]")
                     display_input_ids, display_labels, native_noise = corrupt_native_reference(
                         native_full_ids, display_input_ids,
                         mask_id=self.adapter.mask_token_id, eos_id=self.eos_token_id,

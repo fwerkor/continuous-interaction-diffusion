@@ -50,13 +50,17 @@ fully masked canvas. Genuine prior drafts and closed-loop predictions stay
 editable; correct visible tokens are excluded from CE, and changed/masked
 reference tokens are supervised.
 
-For equal-token-length matched references, a fraction of noninitial noise
-samples reveal only the shared tokens and supervise the differing tokens.
-For other samples ordinary random masks are used. This is teacher-forced
+For matched references, noninitial noise samples either reveal only shared
+tokens or additionally mask some shared tokens. All branch-specific tokens
+remain hidden, including when the two references tokenize to different lengths.
+Paired teacher canvases accommodate both references. This is teacher-forced
 training augmentation only. Full-reference examples have no duplicate span
 loss; legacy fragment loss has coefficient 0.1, and no prescribed answer
-offset. Language-only examples use task-compatible input-only plans and
-remain Display-only, without TCT labels.
+offset. Language-only examples use request-only semantic contexts with varied active
+and stable states, including a second request segment for some long prompts.
+They remain Display-only, without TCT labels or answer-derived Thought.
+The separate pure-Thought curriculum builder also emits reciprocal reference
+metadata; regenerate that optional curriculum to enable matched masking.
 
 No new architecture, extra distillation stage or decoding heuristic is
 introduced. Use a clean initial base for a formal A/B retrain; do not resume

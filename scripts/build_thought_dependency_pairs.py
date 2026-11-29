@@ -23,7 +23,9 @@ STYLES = (
     ("checksum", "For check {key}, report the confirmed integer recorded by the internal reasoning process.", "The confirmed integer is {value}."),
 )
 
-def example(style: int, task: int, variant: int, value: int, *, split: str) -> dict:
+def example(
+    style: int, task: int, variant: int, value: int, *, split: str, other: int | None = None
+) -> dict:
     _, prompt, response = STYLES[style % len(STYLES)]
     key = f"{split[:1].upper()}{style:02d}-{task:05d}"
     answer = response.format(value=value)
@@ -70,6 +72,10 @@ def example(style: int, task: int, variant: int, value: int, *, split: str) -> d
             "training_weight": 4.0,
             "split": split,
             "native_full_display_by_step": {"1": answer},
+            **(
+                {"native_counterfactual_by_step": {"1": response.format(value=other)}}
+                if other is not None else {}
+            ),
             "native_full_display_verified": True,
             "native_full_display_reviewer": "deterministic_computation_fixture",
         },
@@ -85,8 +91,8 @@ def build(output: Path, *, count: int, seed: int, split: str) -> dict:
             value_b = rng.randrange(40, 1800)
             if value_a == value_b:
                 value_b += 1
-            for variant, value in enumerate((value_a, value_b)):
-                row = example(style, i, variant, value, split=split)
+            for variant, (value, other) in enumerate(((value_a, value_b), (value_b, value_a))):
+                row = example(style, i, variant, value, split=split, other=other)
                 encoded = (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
                 out.write(encoded)
                 digest.update(encoded)
