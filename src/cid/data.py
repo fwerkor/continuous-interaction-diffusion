@@ -461,7 +461,7 @@ def _trajectory_example_index(
     length: int,
 ) -> TrajectoryExampleIndex:
     steps = tuple(int(item["step"]) for item in raw.get("thought_targets", ()))
-    training_steps = training_transition_source_steps(steps)
+    training_steps = training_transition_source_steps(steps, metadata=metadata)
     display_lengths = tuple(
         len(str(item.get("text", ""))) for item in raw.get("display_targets", ())
     )
@@ -471,7 +471,7 @@ def _trajectory_example_index(
     )
     compact_metadata = {
         key: metadata[key]
-        for key in ("semantic_task_id", "training_weight")
+        for key in ("semantic_task_id", "training_weight", "task_kind")
         if key in metadata
     }
     max_age_binding_id = next(
@@ -601,10 +601,26 @@ def adjacent_transition_source_steps(steps: Iterable[int]) -> tuple[int, ...]:
     return tuple(step for step in sorted(unique) if step + 1 in unique)
 
 
-def training_transition_source_steps(steps: Iterable[int]) -> tuple[int, ...]:
-    """All trainable source steps, including the virtual empty-state bootstrap."""
+def is_conditioned_thought_fixture(metadata: Mapping[str, Any]) -> bool:
+    """Externally supplied Thought, not a fact inferable from the Prompt.
+
+    Recognize the original task kind as well as newly generated records.
+    """
+    return metadata.get("task_kind") == "thought_dependency_contrast"
+
+
+def training_transition_source_steps(
+    steps: Iterable[int], *, metadata: Mapping[str, Any] | None = None
+) -> tuple[int, ...]:
+    """All causally trainable source steps, including ordinary bootstraps."""
 
     unique = frozenset(int(step) for step in steps)
+    if metadata is not None and is_conditioned_thought_fixture(metadata):
+        if unique != {0, 1}:
+            raise ValueError("conditioned Thought fixture requires exactly steps 0 and 1")
+        # The supplied state already contains the arbitrary fact. There is
+        # no observation or prompt information from which to generate it.
+        return (0,)
     bootstrap = (-1,) if 0 in unique else ()
     return bootstrap + adjacent_transition_source_steps(unique)
 

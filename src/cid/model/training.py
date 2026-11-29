@@ -28,6 +28,7 @@ from cid.data import (
     ThoughtTarget,
     TrajectoryExample,
     TrajectoryExampleIndex,
+    is_conditioned_thought_fixture,
     is_display_process_status,
     load_indexed_jsonl,
     training_transition_source_steps,
@@ -99,7 +100,7 @@ def _adapter_config_matches(saved: dict[str, Any], config: Any) -> bool:
 
 CID_NEURAL_CONTRACT_VERSION = 6
 # Bump independently of neural geometry when teacher labels/loss semantics change.
-CID_SUPERVISION_CONTRACT_VERSION = 3
+CID_SUPERVISION_CONTRACT_VERSION = 4
 STAGE_B_SEMANTIC_SNAPSHOT_FILENAME = "semantic-embedding.pt"
 _PORTABLE_LENGTH_BAND_SIZE = 64
 
@@ -3781,6 +3782,22 @@ class ILLaDATrajectoryTensorizer:
             raise ValueError("timestep must be in [0, 1]")
         if rollout_denoising_steps <= 0:
             raise ValueError("rollout_denoising_steps must be positive")
+        conditioned_thought = is_conditioned_thought_fixture(example.metadata)
+        if conditioned_thought:
+            if source_step != 0 or rollout_state is not None:
+                raise ValueError(
+                    "conditioned Thought fixture requires its supplied teacher state "
+                    "at source step 0; bootstrap and autonomous rollout are invalid"
+                )
+            training_transition_source_steps(
+                (target.step for target in example.thought_targets), metadata=example.metadata
+            )
+            if example.events or example.binding_targets:
+                raise ValueError("conditioned Thought fixture cannot carry tool supervision")
+            if self._display_text(example, 0) != DISPLAY_UNKNOWN_MARKER:
+                raise ValueError(
+                    "conditioned Thought fixture requires an unresolved initial Display"
+                )
         target_step = source_step + 1
         language_only = bool(example.metadata.get("cid_language_sft", False))
         if language_only and (
@@ -4234,7 +4251,10 @@ class ILLaDATrajectoryTensorizer:
                     display_input_ids, display_labels, native_noise = corrupt_native_reference(
                         native_full_ids, display_input_ids,
                         mask_id=self.adapter.mask_token_id, eos_id=self.eos_token_id,
-                        timestep=timestep, generator=generator, alternative=alternative,
+                        # Old fixtures lack reciprocal references. Never reveal an
+                        # answer token from them: use an entirely masked canvas.
+                        timestep=1.0 if conditioned_thought and alternative is None else timestep,
+                        generator=generator, alternative=alternative,
                         denoising_steps=rollout_denoising_steps,
                     )
                     display_noise.fill_(native_noise)
@@ -6231,7 +6251,10 @@ def trajectory_transitions(
     transitions: list[tuple[TrajectoryExample, int]] = []
     for example in examples:
         steps = (target.step for target in example.thought_targets)
-        transitions.extend((example, step) for step in training_transition_source_steps(steps))
+        transitions.extend(
+            (example, step)
+            for step in training_transition_source_steps(steps, metadata=example.metadata)
+        )
     return tuple(transitions)
 
 
@@ -6263,7 +6286,9 @@ def trajectory_rollout_windows(
         source_steps = (
             example.training_source_steps
             if isinstance(example, TrajectoryExampleIndex)
-            else training_transition_source_steps(target.step for target in example.thought_targets)
+            else training_transition_source_steps(
+                (target.step for target in example.thought_targets), metadata=example.metadata
+            )
         )
         if not source_steps:
             continue

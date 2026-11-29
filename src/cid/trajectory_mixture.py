@@ -178,7 +178,9 @@ def materialize_trajectory_mixture(
                         thought_targets = record.get("thought_targets", ())
                         steps = {int(target["step"]) for target in thought_targets}
                         adjacent_sources = adjacent_transition_source_steps(steps)
-                        training_sources = training_transition_source_steps(steps)
+                        training_sources = training_transition_source_steps(
+                            steps, metadata=metadata
+                        )
                         component_transitions += len(adjacent_sources)
                         component_bootstrap_transitions += int(-1 in training_sources)
                         component_training_transitions += len(training_sources)

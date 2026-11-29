@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Build a small deterministic Thought->Display dependency curriculum.
 
-Two trajectories share the exact Prompt but have different realized Thought
-content, so matching the Display reference requires reading that content.
-The initial Display remains unresolved until Thought becomes available.
-No new model component, synthetic tool response or artificial TCT label is used.
+Two fixtures share the exact Prompt but have different externally supplied
+Thought content. These are conditional teacher-state interventions only.
+The trainer must not bootstrap or autonomously roll out these arbitrary facts.
+Use evidence-backed counterfactuals for autonomous interaction training.
 """
 from __future__ import annotations
 
@@ -69,6 +69,7 @@ def example(
             "task_kind": "thought_dependency_contrast",
             "semantic_task_id": f"thought-causal-{split}-{style}-{task:05d}",
             "training_mode": "no_tool",
+            "thought_conditioning": "external_teacher_state",
             "training_weight": 4.0,
             "split": split,
             "native_full_display_by_step": {"1": answer},
@@ -77,7 +78,7 @@ def example(
                 if other is not None else {}
             ),
             "native_full_display_verified": True,
-            "native_full_display_reviewer": "deterministic_computation_fixture",
+            "native_full_display_reviewer": "deterministic_conditioning_fixture",
         },
     }
 

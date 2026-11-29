@@ -239,7 +239,7 @@ def _inspect_dataset_uncached(source: Path) -> DatasetManifest:
             )
             steps = {target.step for target in example.thought_targets}
             adjacent_sources = adjacent_transition_source_steps(steps)
-            training_sources = training_transition_source_steps(steps)
+            training_sources = training_transition_source_steps(steps, metadata=example.metadata)
             transition_count += len(adjacent_sources)
             bootstrap_transition_count += int(-1 in training_sources)
             training_transition_count += len(training_sources)

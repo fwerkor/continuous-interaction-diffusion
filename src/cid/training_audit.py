@@ -58,7 +58,7 @@ def audit_training_trajectories(path: str | Path) -> TrainingDataAudit:
                 raise ValueError(f"invalid CID trajectory at line {line_number}: {exc}") from exc
             examples += 1
             steps = {target.step for target in example.thought_targets}
-            training_sources = training_transition_source_steps(steps)
+            training_sources = training_transition_source_steps(steps, metadata=example.metadata)
             adjacent = tuple(step for step in training_sources if step >= 0)
             adjacent_transitions += len(adjacent)
             bootstrap_transitions += int(-1 in training_sources)

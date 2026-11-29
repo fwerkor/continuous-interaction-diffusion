@@ -34,6 +34,7 @@ from cid.data import (
     dump_jsonl,
     index_training_and_validation_jsonl,
     index_training_jsonl,
+    is_conditioned_thought_fixture,
     load_jsonl,
 )
 from cid.dataset import dump_dataset_manifest, inspect_dataset, validate_neural_training_contract
@@ -1892,6 +1893,11 @@ def _select_end_to_end_validation_examples(
 ) -> tuple[TrajectoryExample, ...]:
     """Pick a deterministic, family-diverse subset for real runtime validation."""
 
+    # Conditional interventions have no autonomous runtime ground truth.
+    examples = tuple(
+        example for example in examples
+        if not is_conditioned_thought_fixture(example.metadata)
+    )
     if limit <= 0 or not examples:
         return ()
     selected: list[TrajectoryExample] = []

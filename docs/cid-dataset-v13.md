@@ -59,8 +59,14 @@ loss; legacy fragment loss has coefficient 0.1, and no prescribed answer
 offset. Language-only examples use request-only semantic contexts with varied active
 and stable states, including a second request segment for some long prompts.
 They remain Display-only, without TCT labels or answer-derived Thought.
-The separate pure-Thought curriculum builder also emits reciprocal reference
-metadata; regenerate that optional curriculum to enable matched masking.
+The optional pure-Thought curriculum is a conditional teacher-state intervention:
+its arbitrary facts cannot be inferred from the Prompt. Both new and legacy
+records of kind `thought_dependency_contrast` train only the single transition
+from the supplied state (source step 0). Bootstrap and autonomous rollout are
+rejected; these examples are excluded from autonomous runtime validation.
+New records contain reciprocal references for shared-context masking; legacy
+records without reciprocal references use a fully masked canvas. Use the
+evidence-backed v1.3 pairs for autonomous closed-loop interaction training.
 
 No new architecture, extra distillation stage or decoding heuristic is
 introduced. Use a clean initial base for a formal A/B retrain; do not resume
