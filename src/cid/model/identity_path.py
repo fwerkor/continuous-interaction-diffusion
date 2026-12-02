@@ -43,6 +43,20 @@ class IdentityPreservingPath(nn.Module):
         self.control_gate = nn.Parameter(torch.tensor([-2.0]))
         self.num_heads = num_heads
         nn.init.normal_(self.thought_queries, std=0.02)
+        # External memory arrives from a frozen semantic embedding whose space is
+        # not the backbone latent space. A zero-initialised residual alignment
+        # keeps the pretrained behaviour at step 0 while giving the model a
+        # trainable way to make percepts readable inside the Display/Thought
+        # cross-attention. Without it the frozen encoding cannot be mapped onto
+        # the latent space by the attention alone.
+        self.percept_alignment = nn.Sequential(
+            nn.Linear(d_model, d_model), nn.GELU(), nn.Linear(d_model, d_model)
+        )
+        nn.init.zeros_(self.percept_alignment[2].weight)
+        nn.init.zeros_(self.percept_alignment[2].bias)
+
+    def _align_external(self, value: Tensor) -> Tensor:
+        return value + self.percept_alignment(value).to(dtype=value.dtype)
 
     @staticmethod
     def _keys(
@@ -186,7 +200,7 @@ class IdentityPreservingPath(nn.Module):
         for kind in ("source", "fact", "percept"):
             value = getattr(batch, f"{kind}_memory").to(dtype=dtype)
             if value.shape[1]:
-                memories.append(value)
+                memories.append(self._align_external(value))
                 memory_keys.append(
                     self._keys(getattr(batch, f"{kind}_padding_mask"), value)
                 )
@@ -259,7 +273,7 @@ class IdentityPreservingPath(nn.Module):
             if value.shape[1]:
                 valid = self._keys(getattr(batch, f"{kind}_padding_mask"), value)
                 external_evidence |= valid.any(dim=1)
-                display_memories.append(value)
+                display_memories.append(self._align_external(value))
                 display_keys_list.append(valid)
                 if kind == "percept":
                     targets = self._percept_restrictions(
