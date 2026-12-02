@@ -3596,7 +3596,19 @@ def load_cid_adapter_checkpoint(
     if not _adapter_config_matches(checkpoint["adapter_config"], adapter.config):
         raise ValueError("checkpoint CID adapter configuration does not match this adapter")
 
-    load_cid_adapter_parameter_state(adapter, checkpoint["model_state"])
+    missing = load_cid_adapter_open_state(adapter, checkpoint["model_state"])
+    if missing:
+        # A checkpoint that predates an additive zero-initialised module loads with
+        # that module at its identity initialisation. This is intentional and
+        # reported so a run cannot silently resume with untrained new capacity.
+        import warnings
+
+        warnings.warn(
+            "checkpoint predates trainable parameters, keeping their initialisation: "
+            + ", ".join(missing),
+            RuntimeWarning,
+            stacklevel=2,
+        )
     state = checkpoint["trainer_state"]
     return CIDTrainerState(
         transitions_seen=int(state["transitions_seen"]),
@@ -3619,6 +3631,32 @@ def load_cid_adapter_parameter_state(
             if tuple(parameter.shape) != tuple(saved.shape):
                 raise ValueError(f"checkpoint parameter shape mismatch: {name}")
             parameter.copy_(saved.to(device=parameter.device, dtype=parameter.dtype))
+
+
+def load_cid_adapter_open_state(
+    adapter: ILLaDACIDAdapter,
+    model_state: Mapping[str, Tensor],
+) -> tuple[str, ...]:
+    """Copy every matching parameter and report trainable ones the checkpoint lacks.
+
+    Used when a checkpoint predates an additive, zero-initialised module: the new
+    parameters keep their initialisation, so the pretrained behaviour is preserved
+    while training can still learn into them.
+    """
+
+    parameters = dict(adapter.named_parameters())
+    missing: list[str] = []
+    with torch.no_grad():
+        for name, parameter in parameters.items():
+            saved = model_state.get(name)
+            if saved is None:
+                if parameter.requires_grad:
+                    missing.append(name)
+                continue
+            if tuple(parameter.shape) != tuple(saved.shape):
+                raise ValueError(f"checkpoint parameter shape mismatch: {name}")
+            parameter.copy_(saved.to(device=parameter.device, dtype=parameter.dtype))
+    return tuple(missing)
 
 
 def gather_stage_b_parameter_state(
