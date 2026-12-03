@@ -315,6 +315,20 @@ class CIDOutputHeads(nn.Module):
         self.argument_query = nn.Linear(
             d_model, max_need_slots * max_argument_slots * d_model, bias=False
         )
+        # Argument values are retrieved by cosine similarity against frozen text
+        # embeddings while argument_query lives in the backbone latent space, so the
+        # similarity sits near zero and every lookup returns nothing. The bridge is
+        # zero-initialised (identity behaviour) and its construction restores the
+        # RNG state, because existing regression tests pin the initialisation stream
+        # of the heads declared around it.
+        rng_state = torch.random.get_rng_state()
+        self.argument_value_alignment = nn.Sequential(
+            nn.Linear(d_model, d_model), nn.GELU(), nn.Linear(d_model, d_model)
+        )
+        torch.random.set_rng_state(rng_state)
+        with torch.no_grad():
+            self.argument_value_alignment[2].weight.zero_()
+            self.argument_value_alignment[2].bias.zero_()
         self.anchor_query = nn.Linear(d_model, max_anchor_slots * d_model, bias=False)
         self.anchor_presence_head = nn.Linear(d_model, max_anchor_slots)
         self.anchor_kind_head = nn.Linear(d_model, max_anchor_slots * num_anchor_kinds)
@@ -428,6 +442,7 @@ class CIDOutputHeads(nn.Module):
             self.max_argument_slots,
             self.d_model,
         )
+        argument_query = argument_query + self.argument_value_alignment(argument_query)
         refresh_logits = self.refresh_head(need_hidden).view(
             batch_size, thought_slots, self.max_need_slots, self.num_refresh_actions
         )

@@ -4835,6 +4835,8 @@ class ILLaDATrajectoryTensorizer:
 
         if tokens_per_percept <= 1 or not target_display_text:
             return None
+        if not percept_texts:
+            return None
         display_ids = self._encode_display_text(target_display_text).flatten().tolist()
         if not display_ids:
             return None
@@ -4844,7 +4846,9 @@ class ILLaDATrajectoryTensorizer:
             try:
                 encoded = list(self.tokenizer.encode(text, add_special_tokens=False))
             except (TypeError, AttributeError):
-                encoded = []
+                return None
+            if not encoded:
+                return None
             encoded = [int(value) for value in encoded][:tokens_per_percept]
             row_spans: list[tuple[int, int]] = []
             for token in encoded:
@@ -4860,6 +4864,8 @@ class ILLaDATrajectoryTensorizer:
                     row_spans.append((position, min(position + 1, display_length)))
             spans.append(tuple(row_spans))
         if not found_any:
+            return None
+        if len(spans) != len(percept_texts):
             return None
         return tuple(spans)
 
