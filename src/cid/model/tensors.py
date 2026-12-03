@@ -372,7 +372,13 @@ def _expand_token_spans(
     display_length: int,
     tokens_per_percept: int,
 ) -> Tensor:
-    """Build ``[1, display_length, percept_count * tokens_per_percept]`` from spans."""
+    """Build ``[1, display_length, percept_count * tokens_per_percept]`` from spans.
+
+    A value such as ``8659`` tokenises into ``865`` + ``9``. Restricting each Display
+    row to the single token that shares its offset left the model able to see only
+    the final digit, which it then repeated. Every row covered by a numeric run may
+    therefore attend to the whole run, so the model can reconstruct the full value.
+    """
 
     width = percept_count * tokens_per_percept
     mask = torch.zeros((1, display_length, width), dtype=torch.bool)
@@ -380,9 +386,38 @@ def _expand_token_spans(
         if not spans:
             mask[0, :, index * tokens_per_percept:(index + 1) * tokens_per_percept] = True
             continue
+        base = index * tokens_per_percept
+        # Group consecutive non-empty spans into runs; a run is one numeric value.
+        run: list[tuple[int, int, int]] = []
         for slot, (start, end) in enumerate(spans):
-            column = index * tokens_per_percept + min(slot, tokens_per_percept - 1)
             start = max(0, min(start, display_length))
             end = max(start, min(end, display_length))
-            mask[0, start:end, column] = True
+            empty = end <= start
+            if empty:
+                if run:
+                    _fill_run(mask, run, base, display_length, tokens_per_percept)
+                    run = []
+                continue
+            run.append((slot, start, end))
+        if run:
+            _fill_run(mask, run, base, display_length, tokens_per_percept)
     return mask
+
+
+def _fill_run(
+    mask: Tensor,
+    run: list[tuple[int, int, int]],
+    base: int,
+    display_length: int,
+    tokens_per_percept: int,
+) -> None:
+    """Let every row of a numeric run attend to all of that run's percept tokens."""
+
+    columns = [base + min(slot, tokens_per_percept - 1) for slot, _, _ in run]
+    rows: set[int] = set()
+    for _, start, end in run:
+        rows.update(range(max(0, start), min(end, display_length)))
+    for row in rows:
+        for column in columns:
+            mask[0, row, column] = True
+

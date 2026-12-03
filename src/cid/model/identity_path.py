@@ -58,6 +58,31 @@ class IdentityPreservingPath(nn.Module):
     def _align_external(self, value: Tensor) -> Tensor:
         return value + self.percept_alignment(value).to(dtype=value.dtype)
 
+    def _display_gate_value(self, percept_evidence: Tensor) -> Tensor:
+        """Scale the Display residual by a gate that only learns from percept rows.
+
+        ``display_gate`` is a single shared scalar, but most training transitions
+        carry no percept.  Those rows only add noise through the residual, so the
+        loss drives the shared scalar -- and with it the residual itself -- towards
+        zero, and the model ends up unable to read any observation at all.
+
+        Keep the scalar's gradient attached only to rows that actually hold external
+        evidence, so a majority of percept-free transitions can no longer close the
+        door on the percept path.
+        """
+
+        gate = torch.sigmoid(self.display_gate)
+        if not self.training:
+            return gate
+        has_percept = percept_evidence.to(dtype=gate.dtype).amax().detach()
+        # ``gate`` still carries gradient, but only via the percept rows; for a batch
+        # with no percept at all the value is used detached.
+        return torch.where(
+            has_percept > 0.0,
+            gate,
+            gate.detach(),
+        )
+
     @staticmethod
     def _keys(
         padding_mask: Tensor | None, reference: Tensor
@@ -325,7 +350,7 @@ class IdentityPreservingPath(nn.Module):
             gate = gate + (
                 soft_reason - soft_reason.detach()
             ).to(dtype=dtype).view(batch_size, 1, 1)
-        y_hidden = y_native + gate * torch.sigmoid(self.display_gate) * self.display_norm(y_delta)
+        y_hidden = y_native + gate * self._display_gate_value(percept_evidence) * self.display_norm(y_delta)
         logits = adapter.output_embeddings(y_hidden)
         if adapter.stage_c_display is not None:
             # Stage C refines the language model's *native* expression path,
