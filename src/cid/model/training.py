@@ -4410,19 +4410,30 @@ class ILLaDATrajectoryTensorizer:
             ),
             detach=True,
         )
-        percept_memory = self.text_encoder.encode_texts(
-            tuple(
-                canonical_percept_text(
-                    source=event.source,
-                    value=event.value,
-                    version=event.version,
-                    target_cells=route.target_cells,
-                    target_display=route.target_display,
-                )
-                for (binding, event), route in zip(percept_projections, percept_routes, strict=True)
-            ),
-            detach=True,
+        percept_texts = tuple(
+            canonical_percept_text(
+                source=event.source,
+                value=event.value,
+                version=event.version,
+                target_cells=route.target_cells,
+                target_display=route.target_display,
+            )
+            for (binding, event), route in zip(percept_projections, percept_routes, strict=True)
         )
+        if percept_texts:
+            # Keep the token grid: a pooled mean vector cannot carry a verbatim
+            # value, and the Display has to reproduce exact digits.
+            percept_grid, percept_token_keys = self.text_encoder.encode_token_grid(
+                percept_texts, detach=True
+            )
+            percept_count, percept_width = percept_grid.shape[1], percept_grid.shape[2]
+            percept_memory = percept_grid.reshape(1, percept_count * percept_width, -1)
+            percept_padding_mask = ~percept_token_keys.reshape(
+                1, percept_count * percept_width
+            )
+        else:
+            percept_memory = self.text_encoder.encode_texts((), detach=True)
+            percept_padding_mask = None
         percept_cell_slots = (
             {
                 runtime_id: slot
@@ -4442,6 +4453,19 @@ class ILLaDATrajectoryTensorizer:
             display_length=display_input_ids.shape[1],
             thought_slots=capacity,
             device=device,
+            tokens_per_percept=(
+                int(percept_memory.shape[1] // max(len(percept_routes), 1))
+                if percept_routes else 1
+            ),
+            token_spans=(
+                self._percept_token_spans(
+                    percept_texts,
+                    target_display,
+                    int(percept_memory.shape[1] // max(len(percept_routes), 1)),
+                    display_input_ids.shape[1],
+                )
+                if percept_routes else None
+            ),
         )
         source_memory = self.text_encoder.encode_source_descriptors(
             example.source_descriptors,
@@ -4464,6 +4488,7 @@ class ILLaDATrajectoryTensorizer:
             display_noise=display_noise,
             fact_memory=fact_memory,
             percept_memory=percept_memory,
+            percept_padding_mask=percept_padding_mask,
             source_memory=source_memory,
             lifecycle_features=lifecycle_features,
             percept_thought_mask=percept_thought_mask,
@@ -4793,6 +4818,51 @@ class ILLaDATrajectoryTensorizer:
             return binding.need_id
         return f"need:{runtime_owner}:{need_slot}"
 
+    def _percept_token_spans(
+        self,
+        percept_texts: tuple[str, ...],
+        target_display_text: str,
+        tokens_per_percept: int,
+        display_length: int,
+    ) -> tuple[tuple[tuple[int, int], ...], ...] | None:
+        """Map each percept's digit-bearing tokens onto Display rows.
+
+        A pooled or blanket routing gives the model no way to know *where* a value
+        belongs. When a percept token appears verbatim in the target reply, point
+        that token slot at the matching Display row so alignment is supervised
+        instead of hoped for.
+        """
+
+        if tokens_per_percept <= 1 or not target_display_text:
+            return None
+        display_ids = self._encode_display_text(target_display_text).flatten().tolist()
+        if not display_ids:
+            return None
+        spans: list[tuple[tuple[int, int], ...]] = []
+        found_any = False
+        for text in percept_texts:
+            try:
+                encoded = list(self.tokenizer.encode(text, add_special_tokens=False))
+            except (TypeError, AttributeError):
+                encoded = []
+            encoded = [int(value) for value in encoded][:tokens_per_percept]
+            row_spans: list[tuple[int, int]] = []
+            for token in encoded:
+                position = None
+                for offset in range(len(display_ids)):
+                    if display_ids[offset] == token:
+                        position = offset
+                        break
+                if position is None:
+                    row_spans.append((0, 0))
+                else:
+                    found_any = True
+                    row_spans.append((position, min(position + 1, display_length)))
+            spans.append(tuple(row_spans))
+        if not found_any:
+            return None
+        return tuple(spans)
+
     def _percept_target_masks(
         self,
         routes: tuple[CIDRolloutBindingRoute, ...],
@@ -4801,6 +4871,8 @@ class ILLaDATrajectoryTensorizer:
         display_length: int,
         thought_slots: int,
         device: torch.device,
+        tokens_per_percept: int = 1,
+        token_spans: tuple[tuple[tuple[int, int], ...], ...] | None = None,
     ) -> tuple[Tensor, Tensor]:
         return build_percept_routing_masks(
             tuple(route.target_cells for route in routes),
@@ -4809,6 +4881,8 @@ class ILLaDATrajectoryTensorizer:
             thought_slots=thought_slots,
             display_length=display_length,
             device=device,
+            token_spans=token_spans,
+            tokens_per_percept=tokens_per_percept,
         )
 
     @staticmethod

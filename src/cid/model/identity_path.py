@@ -236,7 +236,7 @@ class IdentityPreservingPath(nn.Module):
             base_thought=thought, thought_hidden=t_hidden,
             thought_occupancy=neural_occupancy,
             display_hidden=y_native, display_logits=base_logits,
-            source_memory=batch.source_memory.to(dtype=dtype),
+            source_memory=self._align_external(batch.source_memory.to(dtype=dtype)),
             source_padding_mask=batch.source_padding_mask,
         )
 
@@ -338,7 +338,7 @@ class IdentityPreservingPath(nn.Module):
             base_thought=thought, thought_hidden=t_hidden,
             thought_occupancy=neural_occupancy,
             display_hidden=y_hidden, display_logits=logits,
-            source_memory=batch.source_memory.to(dtype=dtype),
+            source_memory=self._align_external(batch.source_memory.to(dtype=dtype)),
             source_padding_mask=batch.source_padding_mask,
         )
         # Runtime must take at least one more step after creating a Thought

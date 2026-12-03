@@ -3109,7 +3109,11 @@ def test_rollout_observation_requires_an_executable_predicted_binding() -> None:
     )
 
     teacher = tensorizer.tensorize(example, source_step=1, timestep=0.0)
-    assert teacher.batch.percept_memory.shape[1] == 1
+    # One observation now contributes its whole token grid instead of a single
+    # pooled vector, so exact values stay readable by the Display attention.
+    assert teacher.batch.percept_memory.shape[1] > 1
+    assert teacher.batch.percept_memory.shape[1] == teacher.batch.percept_display_mask.shape[-1]
+    assert teacher.batch.percept_padding_mask is not None
     assert teacher.targets.need_targets.sum() == 0
 
     rollout = CIDRolloutState(

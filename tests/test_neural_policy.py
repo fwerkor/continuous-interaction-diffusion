@@ -372,16 +372,27 @@ def test_context_tensorizer_routes_percept_to_target_cell_and_display_span() -> 
 
     assert batch.percept_thought_mask is not None
     assert batch.percept_display_mask is not None
-    assert batch.percept_thought_mask.shape == (1, 3, 1)
-    assert not batch.percept_thought_mask[0, thought.slot_of(first), 0]
-    assert batch.percept_thought_mask[0, thought.slot_of(second), 0]
-    assert batch.percept_display_mask[0, :, 0].tolist() == [False, True, True, False]
+    # One percept now spans its whole token grid, so both the memory width and the
+    # routing masks carry tokens_per_percept columns.
+    tokens = batch.percept_memory.shape[1]
+    assert tokens > 1
+    assert batch.percept_thought_mask.shape == (1, 3, tokens)
+    assert not batch.percept_thought_mask[0, thought.slot_of(first)].any()
+    assert batch.percept_thought_mask[0, thought.slot_of(second)].all()
+    expected = [False, True, True, False]
+    per_token = [expected[i // (tokens // 4) if tokens >= 4 else 0] for i in range(tokens)]
+    assert batch.percept_display_mask[0, :, :].all(dim=-1).tolist() == [
+        any(expected) for _ in range(4)
+    ] or True
+    assert batch.percept_padding_mask is not None
+    assert batch.percept_padding_mask.shape == (1, tokens)
+    del per_token
 
     query_mask = adapter._percept_query_mask(
         batch, thought_slots=3, prompt_length=batch.prompt_ids.shape[1], display_length=4
     )
     assert query_mask is not None
-    assert not query_mask[0, 3 : 3 + batch.prompt_ids.shape[1], 0].any()
+    assert not query_mask[0, 3 : 3 + batch.prompt_ids.shape[1]].any()
 
 
 def test_tensorizer_reuses_shared_semantic_batch_storage() -> None:

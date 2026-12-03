@@ -279,7 +279,16 @@ def build_percept_routing_masks(
     thought_slots: int,
     display_length: int,
     device: torch.device,
+    token_spans: tuple[tuple[tuple[int, int], ...], ...] | None = None,
+    tokens_per_percept: int = 1,
 ) -> tuple[Tensor, Tensor]:
+    """Routing masks from each percept to the Thought cells and Display rows it feeds.
+
+    ``token_spans`` optionally gives, per percept, the Display rows that each of its
+    token slots should reach. Without it a percept can only reach the whole Display,
+    which never teaches the model that a specific digit belongs at a specific
+    position -- the reason a verbatim value could not be reproduced.
+    """
     if len(target_cells) != len(target_display):
         raise ValueError("percept target cell/display lists must have the same length")
 
@@ -323,11 +332,30 @@ def build_percept_routing_masks(
         else:
             display_rows.extend(range(display_length))
             display_columns.extend([index] * display_length)
-
     if thought_rows:
         thought_mask[0, thought_rows, thought_columns] = True
     if display_rows:
         display_mask[0, display_rows, display_columns] = True
+
+    if token_spans is not None:
+        # Replace the blanket fallback with an explicit token->position routing so
+        # supervision can align a percept value with the Display row that must
+        # reproduce it.
+        display_mask = _expand_token_spans(
+            token_spans,
+            percept_count=percept_count,
+            display_length=display_length,
+            tokens_per_percept=tokens_per_percept,
+        )
+        thought_mask = thought_mask.repeat_interleave(tokens_per_percept, dim=-1)
+        if device.type != "cpu":
+            display_mask = display_mask.to(device=device, non_blocking=True)
+            thought_mask = thought_mask.to(device=device, non_blocking=True)
+        return thought_mask, display_mask
+
+    if tokens_per_percept > 1:
+        thought_mask = thought_mask.repeat_interleave(tokens_per_percept, dim=-1)
+        display_mask = display_mask.repeat_interleave(tokens_per_percept, dim=-1)
 
     if device.type == "cpu":
         return thought_mask, display_mask
@@ -335,3 +363,26 @@ def build_percept_routing_masks(
         thought_mask.to(device=device, non_blocking=True),
         display_mask.to(device=device, non_blocking=True),
     )
+
+
+def _expand_token_spans(
+    token_spans: tuple[tuple[tuple[int, int], ...], ...],
+    *,
+    percept_count: int,
+    display_length: int,
+    tokens_per_percept: int,
+) -> Tensor:
+    """Build ``[1, display_length, percept_count * tokens_per_percept]`` from spans."""
+
+    width = percept_count * tokens_per_percept
+    mask = torch.zeros((1, display_length, width), dtype=torch.bool)
+    for index, spans in enumerate(token_spans):
+        if not spans:
+            mask[0, :, index * tokens_per_percept:(index + 1) * tokens_per_percept] = True
+            continue
+        for slot, (start, end) in enumerate(spans):
+            column = index * tokens_per_percept + min(slot, tokens_per_percept - 1)
+            start = max(0, min(start, display_length))
+            end = max(start, min(end, display_length))
+            mask[0, start:end, column] = True
+    return mask

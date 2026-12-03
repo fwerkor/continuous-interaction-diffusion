@@ -154,12 +154,20 @@ class ILLaDAContextTensorizer:
             tuple(self._fact_text(item) for item in context.facts.items.values()),
             detach=True,
         )
-        percept_memory = self.text_encoder.encode_texts(
-            tuple(self._percept_text(item) for item in context.percepts),
-            detach=True,
-        )
+        percept_texts = tuple(self._percept_text(item) for item in context.percepts)
+        if percept_texts:
+            # Match training exactly: keep the token grid so exact values survive.
+            percept_grid, percept_token_keys = self.text_encoder.encode_token_grid(
+                percept_texts, detach=True
+            )
+            count, width = percept_grid.shape[1], percept_grid.shape[2]
+            percept_memory = percept_grid.reshape(1, count * width, -1)
+            percept_padding_mask = ~percept_token_keys.reshape(1, count * width)
+        else:
+            percept_memory = self.text_encoder.encode_texts((), detach=True)
+            percept_padding_mask = None
         percept_thought_mask, percept_display_mask = self._percept_target_masks(
-            context, device=device
+            context, device=device, tokens_per_percept=(width if percept_texts else 1)
         )
         source_memory = self.text_encoder.encode_source_descriptors(
             context.sources,
@@ -176,6 +184,7 @@ class ILLaDAContextTensorizer:
             display_noise=display_noise,
             fact_memory=fact_memory,
             percept_memory=percept_memory,
+            percept_padding_mask=percept_padding_mask,
             source_memory=source_memory,
             lifecycle_features=lifecycle_features,
             percept_thought_mask=percept_thought_mask,
@@ -200,20 +209,26 @@ class ILLaDAContextTensorizer:
 
     @staticmethod
     def _percept_target_masks(
-        context: ModelContext, *, device: torch.device
+        context: ModelContext, *, device: torch.device, tokens_per_percept: int = 1
     ) -> tuple[torch.Tensor, torch.Tensor]:
         cell_slots = {
             cell.cell_id: slot
             for slot, cell in enumerate(context.thought.cells)
             if cell.occupied and cell.cell_id is not None
         }
-        return build_percept_routing_masks(
+        mask_thought, mask_display = build_percept_routing_masks(
             tuple(percept.target_cells for percept in context.percepts),
             tuple(percept.target_display for percept in context.percepts),
             cell_slots=cell_slots,
             thought_slots=context.thought.capacity,
             display_length=len(context.display.token_ids),
             device=device,
+        )
+        if tokens_per_percept <= 1:
+            return mask_thought, mask_display
+        return (
+            mask_thought.repeat_interleave(tokens_per_percept, dim=-1),
+            mask_display.repeat_interleave(tokens_per_percept, dim=-1),
         )
 
 

@@ -381,9 +381,41 @@ class ILLaDATextEncoder:
         result = pooled.unsqueeze(0)
         return result.detach() if detach else result
 
+    def encode_token_grid(
+        self, texts: tuple[str, ...], *, detach: bool = True
+    ) -> tuple[Tensor, Tensor]:
+        """Embed several texts without pooling, padded to a shared token width.
+
+        A pooled mean vector cannot carry a verbatim value such as ``891``; the
+        external-memory attention needs the individual token rows.  Returns
+        ``[1, N, T, D]`` embeddings and ``[1, N, T]`` validity keys.
+        """
+
+        if not texts:
+            return (
+                torch.zeros(
+                    (1, 0, 0, self.d_model), device=self.device, dtype=self.dtype
+                ),
+                torch.zeros((1, 0, 0), device=self.device, dtype=torch.bool),
+            )
+        encoded = self.tokenizer(
+            list(texts),
+            add_special_tokens=False,
+            padding=True,
+            return_tensors="pt",
+        )
+        input_ids = encoded["input_ids"].to(device=self.embedding_device)
+        if detach or self.is_frozen_snapshot:
+            with torch.no_grad():
+                embeddings = self._embedding(input_ids)
+        else:
+            embeddings = self._embedding(input_ids)
+        embeddings = embeddings.to(device=self.device, dtype=self.dtype)
+        keys = encoded["attention_mask"].to(device=self.device, dtype=torch.bool)
+        return embeddings.unsqueeze(0), keys.unsqueeze(0)
+
     def _semantic_cache_safe(self) -> bool:
         return self.is_frozen_snapshot or not self._embedding.weight.requires_grad
-
     @staticmethod
     def _remember(cache: OrderedDict, key: Any, value: Tensor, limit: int) -> None:
         cache[key] = value
