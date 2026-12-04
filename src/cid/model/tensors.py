@@ -228,6 +228,12 @@ class CIDTensorBatch:
     percept_padding_mask: Tensor | None = None
     source_padding_mask: Tensor | None = None
     sample_mask: Tensor | None = None
+    # Percept tokens placed inside the backbone sequence, between prompt and
+    # display. Routing a percept only through the parallel cross-attention left the
+    # value unusable; the backbone's own self-attention is what actually reads
+    # numbers (the same value supplied via the prompt is reproduced perfectly).
+    percept_sequence_ids: Tensor | None = None
+    percept_sequence_mask: Tensor | None = None
 
 
 @dataclass(slots=True)

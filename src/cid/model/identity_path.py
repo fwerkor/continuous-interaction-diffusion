@@ -8,6 +8,10 @@ from cid.model.ar import AR_CID_MODEL_TYPES, bidirectional_ar_hidden_states
 from cid.model.language_preservation import native_language_kl
 from cid.model.tensors import CIDTensorBatch, CIDTensorOutput, live_slot_occupancy
 
+# Lowest logit the Display residual gate may reach. Prevents the residual from
+# being switched off permanently by transitions that carry no percept.
+DISPLAY_GATE_FLOOR_LOGIT = -2.0
+
 
 class IdentityPreservingPath(nn.Module):
     """One pretrained backbone pass; CID interaction uses small cross-attention residuals.
@@ -56,7 +60,18 @@ class IdentityPreservingPath(nn.Module):
         nn.init.zeros_(self.percept_alignment[2].bias)
 
     def _align_external(self, value: Tensor) -> Tensor:
-        return value + self.percept_alignment(value).to(dtype=value.dtype)
+        """Pass external memory through unchanged.
+
+        A learned residual projection used to sit here to bridge the frozen text
+        embedding into the backbone space. It helped when percepts were single
+        pooled vectors, but with token-grid percepts the raw embeddings already
+        carry the value: two different numbers differ by 1.20x the embedding norm,
+        while the trained projection cut that contrast to 0.52x and the Display
+        could no longer tell 8659 from 1234. Token embeddings reach the
+        cross-attention unmodified; the projection is kept only so older
+        checkpoints still load.
+        """
+        return value
 
     def _display_gate_value(self, percept_evidence: Tensor) -> Tensor:
         """Scale the Display residual by a gate that only learns from percept rows.
@@ -72,6 +87,14 @@ class IdentityPreservingPath(nn.Module):
         """
 
         gate = torch.sigmoid(self.display_gate)
+        # A floor keeps the percept pathway from collapsing: once the residual is
+        # switched off, it can never receive the gradient that would make it useful
+        # again, so a closed gate is a one-way door rather than a learned trade-off.
+        # The floor is low enough to stay harmless where no evidence exists (those
+        # rows are already gated to zero by ``gate``) but keeps the residual alive
+        # long enough to learn.
+        floor = torch.sigmoid(self.display_gate.new_tensor(DISPLAY_GATE_FLOOR_LOGIT))
+        gate = floor + (1.0 - floor) * gate
         if not self.training:
             return gate
         has_percept = percept_evidence.to(dtype=gate.dtype).amax().detach()
@@ -185,6 +208,29 @@ class IdentityPreservingPath(nn.Module):
         token_ids = torch.cat(
             (batch.prompt_ids, adapter.backbone_display_ids(batch.display_ids)), dim=1
         )
+        # Splice observed percept tokens into the backbone sequence between prompt
+        # and Display. A value handed to the parallel cross-attention was never
+        # reproduced, while the same value in the prompt is copied exactly, so the
+        # backbone's self-attention is the path that actually reads it. The segment
+        # is only present when an observation exists, which keeps ordinary
+        # prompt-only behaviour byte-identical to the pretrained model.
+        percept_sequence_length = 0
+        percept_seq = getattr(batch, "percept_sequence_ids", None)
+        if percept_seq is not None and percept_seq.shape[1]:
+            percept_sequence_length = int(percept_seq.shape[1])
+            seq_mask = getattr(batch, "percept_sequence_mask", None)
+            if seq_mask is None:
+                seq_mask = percept_seq.ne(adapter.eos_token_id)
+            seq_keys = seq_mask.bool()
+            token_ids = torch.cat(
+                (token_ids[:, :prompt_length], percept_seq.to(token_ids.dtype),
+                 token_ids[:, prompt_length:]),
+                dim=1,
+            )
+            keys = torch.cat(
+                (keys[:, :prompt_length], seq_keys.to(keys.dtype), keys[:, prompt_length:]),
+                dim=1,
+            )
         # CID keeps a logical terminal EOS, but the original LFM diffusion
         # model never sees this sentinel. Drop it before native inference so
         # the remaining MASK window exactly matches the pretrained protocol.
@@ -196,7 +242,7 @@ class IdentityPreservingPath(nn.Module):
             hidden = torch.cat(
                 (hidden, hidden.new_zeros((batch_size, 1, hidden.shape[-1]))), dim=1
             )
-        y_native = hidden[:, prompt_length:, :]
+        y_native = hidden[:, prompt_length + percept_sequence_length:, :]
         thought = batch.thought_semantic.to(dtype=dtype)
         occupancy = batch.slot_occupancy.to(dtype=dtype).clamp(0.0, 1.0)
         lifecycle = (

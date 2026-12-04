@@ -65,6 +65,7 @@ from cid.model.encoding import (
     ILLaDATextEncoder,
     canonical_fact_text,
     canonical_percept_text,
+    canonical_percept_value_text,
     stable_text,
 )
 from cid.model.illada import ILLaDACIDAdapter
@@ -304,6 +305,26 @@ def collate_training_steps(
     )
     percept_thought_mask = _collate_percept_masks(steps, "thought")
     percept_display_mask = _collate_percept_masks(steps, "display")
+    percept_sequence_ids = None
+    percept_sequence_mask = None
+    if any(step.batch.percept_sequence_ids is not None for step in steps):
+        reference = steps[0].batch.prompt_ids
+        rows = []
+        for step in steps:
+            seq = step.batch.percept_sequence_ids
+            rows.append(seq if seq is not None else reference.new_zeros((1, 0)))
+        percept_sequence_ids, _ = _pad_2d(tuple(rows), pad_value=0)
+        percept_sequence_mask = torch.zeros_like(percept_sequence_ids, dtype=torch.bool)
+        for row, step in enumerate(steps):
+            seq = step.batch.percept_sequence_ids
+            if seq is None:
+                continue
+            width = int(seq.shape[1])
+            mask = step.batch.percept_sequence_mask
+            if mask is None:
+                percept_sequence_mask[row, :width] = True
+            else:
+                percept_sequence_mask[row, :width] = mask[0].to(torch.bool)
     source_memory, source_padding_mask = _pad_3d(tuple(step.batch.source_memory for step in steps))
     display_labels, _ = _pad_2d(
         tuple(step.targets.display_ids for step in steps),
@@ -330,6 +351,8 @@ def collate_training_steps(
         percept_thought_mask=percept_thought_mask,
         percept_display_mask=percept_display_mask,
         prompt_padding_mask=prompt_padding_mask,
+        percept_sequence_ids=percept_sequence_ids,
+        percept_sequence_mask=percept_sequence_mask,
         display_padding_mask=display_padding_mask,
         fact_padding_mask=fact_padding_mask,
         percept_padding_mask=percept_padding_mask,
@@ -4477,6 +4500,41 @@ class ILLaDATrajectoryTensorizer:
         # IDs.
         display_padding_mask = torch.zeros_like(display_input_ids, dtype=torch.bool)
 
+        # Mirror the runtime exactly: observed values also enter the backbone
+        # sequence as running context. Training and inference must build this the
+        # same way or the model learns a pathway it never sees at runtime.
+        percept_sequence_ids = None
+        percept_sequence_mask = None
+        # Only splice an observation into the sequence when the reply actually
+        # reproduces a value that was observed. Computational tasks take the
+        # observation as an intermediate input and produce a derived answer, so
+        # dropping their observation into the text teaches the model to narrate the
+        # payload ("The Percept object is ...") instead of answering.
+        observed_values = tuple(
+            canonical_percept_value_text(event.value)
+            for (binding, event), route in zip(
+                percept_projections, percept_routes, strict=True
+            )
+        )
+        copies_observed_value = any(
+            value and value.strip() and value.strip() in target_display
+            for value in observed_values
+        )
+        if percept_texts and copies_observed_value:
+            observed = ", ".join(observed_values)
+            # Stated as a plain fact rather than a field label: "Observation:" and
+            # JSON payloads made the model narrate the payload ("format(record_lookup,
+            # ...)") instead of answering with the value.
+            segment = f" The observed value is {observed}."
+            # Plain tokenisation: the chat template would wrap this fragment in
+            # [Question]...[/Answer] markup and the model would learn to emit that
+            # instead of an answer. encode_token_grid already batches without
+            # special tokens, so every tokenizer backend takes the same path.
+            seq = self.text_encoder.tokenize_segment(segment)
+            if seq.shape[1]:
+                percept_sequence_ids = seq.to(device=device, dtype=torch.long)
+                percept_sequence_mask = torch.ones_like(percept_sequence_ids, dtype=torch.bool)
+
         batch = CIDTensorBatch(
             thought_semantic=thought_corruption.semantic,
             role_features=role_features,
@@ -4493,6 +4551,8 @@ class ILLaDATrajectoryTensorizer:
             lifecycle_features=lifecycle_features,
             percept_thought_mask=percept_thought_mask,
             percept_display_mask=percept_display_mask,
+            percept_sequence_ids=percept_sequence_ids,
+            percept_sequence_mask=percept_sequence_mask,
             display_padding_mask=display_padding_mask,
         )
         observed_binding_ids = frozenset(binding.need_id for binding, _ in percept_projections)

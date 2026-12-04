@@ -261,6 +261,25 @@ class ILLaDATextEncoder:
         )
         return input_ids.to(device=self.device)
 
+    def tokenize_segment(self, text: str) -> Tensor:
+        """Tokenise a plain fragment without chat markup or special tokens.
+
+        Used to splice an observation into the backbone sequence: the chat template
+        would otherwise wrap it in [Question]/[Answer] markup that the model learns
+        to reproduce verbatim.
+        """
+        if not text:
+            return torch.empty((1, 0), dtype=torch.long, device=self.device)
+        encoded = self.tokenizer(
+            [text], add_special_tokens=False, padding=True, return_tensors="pt"
+        )
+        ids = encoded["input_ids"].to(device=self.device, dtype=torch.long)
+        if isinstance(ids, list):
+            ids = torch.tensor(ids, device=self.device, dtype=torch.long)
+        while ids.dim() > 2:
+            ids = ids[0]
+        return ids
+
     def tokenize_prompt(self, text: str, *, protocol: str = "cid") -> Tensor:
         if protocol == "lfm-native":
             if self.tokenizer.chat_template is None:
@@ -546,6 +565,34 @@ def canonical_source_text(item: SourceDescriptor | Mapping[str, Any]) -> str:
             f"promote_results_to_fact={promote_results_to_fact}",
         )
     )
+
+
+def canonical_percept_value_text(value: Any) -> str:
+    """Render an observation value as the short phrase the model can copy.
+
+    The structured percept transport ("source=... | value={'value': 8659, ...}")
+    is a latent target, not language: feeding it verbatim into the backbone sequence
+    makes the model emit markup instead of an answer. This keeps only the payload a
+    reader would say out loud.
+    """
+
+    if isinstance(value, Mapping):
+        for key in ("value", "text", "result", "answer"):
+            if key in value and value[key] is not None:
+                inner = value[key]
+                unit = value.get("unit")
+                text = stable_text(inner)
+                # "8659 integer" reads as markup; only append a real unit word.
+                if (
+                    unit
+                    and isinstance(unit, str)
+                    and unit.strip()
+                    and unit.strip().lower() not in {"integer", "int", "value", "none"}
+                ):
+                    return f"{text} {unit.strip()}"
+                return text
+        return stable_text(dict(value))
+    return stable_text(value)
 
 
 def canonical_percept_text(

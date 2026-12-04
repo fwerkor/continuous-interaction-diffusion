@@ -23,6 +23,7 @@ from cid.model.encoding import (
     ILLaDATextEncoder,
     canonical_fact_text,
     canonical_percept_text,
+    canonical_percept_value_text,
 )
 from cid.model.illada import ILLADA_8B_BASE, ILLaDACIDAdapter
 from cid.model.lfm_native import LFMNativeDisplayDecoder
@@ -169,6 +170,29 @@ class ILLaDAContextTensorizer:
         percept_thought_mask, percept_display_mask = self._percept_target_masks(
             context, device=device, tokens_per_percept=(width if percept_texts else 1)
         )
+        # Also splice the observation into the backbone sequence. Values are read by
+        # the backbone's self-attention, not by the parallel residual, so this is the
+        # pathway that makes an observed number reproducible. Phrased as running
+        # context so the surrounding language distribution stays natural.
+        percept_sequence_ids = None
+        percept_sequence_mask = None
+        if percept_texts:
+            observed = ", ".join(
+                canonical_percept_value_text(item.observation.value)
+                for item in context.percepts
+            )
+            # Stated as a plain fact rather than a field label: "Observation:" and
+            # JSON payloads made the model narrate the payload ("format(record_lookup,
+            # ...)") instead of answering with the value.
+            segment = f" The observed value is {observed}."
+            # Plain tokenisation: the chat template would wrap this fragment in
+            # [Question]...[/Answer] markup and the model would learn to emit that
+            # instead of an answer. encode_token_grid already batches without
+            # special tokens, so every tokenizer backend takes the same path.
+            seq = self.text_encoder.tokenize_segment(segment)
+            if seq.shape[1]:
+                percept_sequence_ids = seq.to(device=device, dtype=torch.long)
+                percept_sequence_mask = torch.ones_like(percept_sequence_ids, dtype=torch.bool)
         source_memory = self.text_encoder.encode_source_descriptors(
             context.sources,
             detach=True,
@@ -190,6 +214,8 @@ class ILLaDAContextTensorizer:
             percept_thought_mask=percept_thought_mask,
             percept_display_mask=percept_display_mask,
             display_padding_mask=display_padding_mask,
+            percept_sequence_ids=percept_sequence_ids,
+            percept_sequence_mask=percept_sequence_mask,
         )
 
     @staticmethod
