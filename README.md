@@ -558,6 +558,49 @@ trainer computes a deterministic teacher-forced validation loss after every epoc
 validation does not update parameters or trigger automatic early stopping. For inference,
 `load_cid_adapter_checkpoint()` loads the CID-only state without constructing a trainer.
 
+### Full-parameter training from LFM2.5
+
+For the 0.4B model, use `joint` with `lfm-native`. Each step packs the live
+Thought vectors, the native chat prompt and the Display canvas into one sequence.
+Every live vector enters the first convolution and passes through all 16 layers.
+The first global attention layer is layer 3. The input keeps the original prompt
+and answer positions adjacent. Empty slots, retired cells, padding and the final
+transport EOS take no positions in the packed sequence.
+
+The model adds a learned projection of role, lifecycle, uncertainty and noise
+to each semantic vector in embedding RMS units. Facts and addressed percepts
+condition the input before the backbone. The runtime routes observations to their
+initial recipients. Subsequent self-attention can share the information.
+The tied language head reads the Display rows directly. Vacant slots query the
+last hidden states to propose allocations. A newly committed cell becomes a
+backbone input on the following step. The runtime keeps physical IDs stable
+when the packed length changes.
+
+At initialization, with an empty TCT and no external evidence, the model sees
+the pretrained masked-LM sequence. The original prompt template, vocabulary,
+answer terminator and masked-token prediction objective are retained. This
+provides a baseline for language regression checks during fine-tuning.
+
+The following recipe starts with pretrained LFM weights, fresh CID parameters
+and a new optimizer. All model parameters train from step one. The separate
+frozen embedding snapshot supplies stable semantic targets. The peak rates
+are `1e-4` for CID, `3e-6` for the backbone and `5e-7` for the tied embeddings.
+The language SFT budget is 20% of the mixed token budget. The three epochs
+use rollout probabilities of 0, 0.5 and 1 for eligible transitions. Language-only
+examples preserve the empty TCT and receive no Thought labels.
+
+```bash
+export MODEL=LiquidAI/LFM2.5-Encoder-350M-Diffusion
+export TRAIN_DATA=data/train-v14.jsonl VAL_DATA=data/validation-v14.jsonl
+export LANGUAGE_DATA=data/language-sft-train.jsonl OUT=runs/native-joint
+CUDA_VISIBLE_DEVICES=0,1,2 scripts/train-native-joint.sh
+```
+
+Use a new output directory for a fresh run. To resume the same run, append
+`--resume "$OUT/stage-b-latest"` to the command. The launcher uses three GPU
+ranks by default. Existing identity-preserving checkpoints keep their own
+architecture. They cannot initialize this joint adapter directly.
+
 ### Stage B full-parameter training
 
 After Stage A has learned the CID runtime contract, `train-full` performs one joint full-parameter
@@ -589,7 +632,7 @@ throughput-oriented auto profile when CUDA memory is at least 40 GiB:
 - one **target total** epoch by default. On resume, `--epochs 1` means finish epoch 1, with no
   additional epoch scheduled.
 
-A completed Stage A CID checkpoint is required for a fresh Stage B launch:
+The following iLLaDA continuation uses a completed Stage A CID checkpoint.
 
 ```bash
 WORLD_SIZE=6
