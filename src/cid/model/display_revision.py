@@ -59,12 +59,21 @@ class DisplayRevisionController:
         self._streak: Tensor | None = None
         self._evidence: object = None
         self._last_step: int | None = None
-        self._evidence_changed = False
         self._loop_attempts: dict[int, int] = {}
         self._loop_finalized: set[int] = set()
         self.loop_repairs = 0
         self.loop_fallbacks = 0
         self.loop_detected = 0
+
+    def observe_native_step(self, step: int) -> None:
+        """Only a trajectory restart invalidates native edit history.
+
+        Percepts and result slots condition the model. Their arrival, disappearance
+        or reallocation cannot reopen an accepted boundary or replace its prefix.
+        """
+        if self._last_step is not None and step <= self._last_step:
+            self.reset()
+        self._last_step = step
 
     def observe_context(self, context: object) -> None:
         """Update the revision epoch from the runtime's external evidence."""
@@ -83,14 +92,10 @@ class DisplayRevisionController:
         sources: tuple[object, ...] = (),
         percepts: tuple[object, ...] = (),
     ) -> None:
-        """Share the same evidence invalidation rule with detached training rollout."""
+        """Invalidate non-native anchors when the external evidence changes."""
         evidence = (facts_revision, sources, percepts)
-        if self._last_step is not None:
-            changed = evidence != self._evidence
-            new_evidence = changed and step > self._last_step
-            if step <= self._last_step or changed:
-                self.reset()
-                self._evidence_changed = new_evidence
+        if self._last_step is not None and (step <= self._last_step or evidence != self._evidence):
+            self.reset()
         self._evidence = evidence
         self._last_step = step
 
@@ -108,8 +113,8 @@ class DisplayRevisionController:
         """Retain native confidence reveal while allowing gated edits to visible tokens.
 
         Revising a token reopens a MASK; the next forward pass fills it using
-        the native model's single-token confidence rule. Existing EOS may be
-        reopened on new external evidence, without clearing the accepted prefix.
+        the native model's confidence rule. A generated EOS must pass the
+        same correction test as text. The final sentinel is never editable.
         """
         if not 0.0 <= revision_fraction <= 1.0 or revision_margin < 0.0:
             raise ValueError("invalid native Display revision parameters")
@@ -133,96 +138,72 @@ class DisplayRevisionController:
             for row_index in range(token_ids.shape[0]):
                 row = token_ids[row_index]
                 revised = result[row_index]
-                previous_eos = torch.nonzero(row[:-1] == decoder.eos_id, as_tuple=False).flatten()
-                if self._evidence_changed and revision_fraction and previous_eos.numel():
-                    stop = int(previous_eos[0])
-                    if stop >= 2 and bool(row[:stop].ne(decoder.mask_id).all()):
-                        # Native masked-LM logits can also propose a shifted
-                        # suffix: the CID splice preserves its stable tokens.
-                        scores = logits[row_index, :-1, :decoder.vocab_size].float().clone()
-                        if decoder.special_ids:
-                            scores[:, decoder.special_ids] = -torch.inf
-                        probabilities = scores.softmax(dim=-1)
-                        guesses = probabilities.argmax(dim=-1)
-                        confidence = probabilities.gather(-1, guesses[:, None]).squeeze(-1)
-                        current_prob = probabilities.gather(-1, row[:-1, None]).squeeze(-1)
-                        proposal = torch.cat((guesses, row[-1:]))
-                        gains = torch.cat((confidence - current_prob, confidence.new_zeros(1)))
-                        gains[:-1].masked_fill_(
-                            confidence < self.config.correction_probability, 0.0
-                        )
-                        scheduler = CIDDiffusionScheduler(decoder.mask_id, decoder.eos_id)
-                        edit = scheduler._structural_display_edit(
-                            row[:-1], proposal[:-1], gains[:-1], eos_position=stop,
-                            revision_fraction=revision_fraction,
-                            revision_margin=max(revision_margin, self.config.correction_gain),
-                        )
-                        if edit is not None:
-                            start, delete_count, inserted = edit
-                            active = row[:stop + 1].tolist()
-                            updated = [*active[:start], *inserted, *active[start + delete_count:]]
+                if revision_fraction == 0.0:
+                    continue
+                # Score accepted tokens through the first real EOS. The last
+                # position is a permanent sentinel, never a model prediction.
+                boundaries = torch.nonzero(row[:-1] == decoder.eos_id).flatten()
+                stop = int(boundaries[0]) if boundaries.numel() else row.numel() - 1
+                end = min(stop + 1, row.numel() - 1)
+                active = row[:end]
+                scores = logits[row_index, :end, :decoder.vocab_size].float().clone()
+                if decoder.special_ids:
+                    scores[:, decoder.special_ids] = -torch.inf
+                probabilities = scores.softmax(dim=-1)
+                confidence, guesses = probabilities.max(dim=-1)
+                current = probabilities.gather(-1, active[:, None]).squeeze(-1)
+                gains = confidence - current
+                margin = max(revision_margin, self.config.correction_gain)
+                strong = (
+                    active.ne(decoder.mask_id)
+                    & guesses.ne(active)
+                    & confidence.ge(self.config.correction_probability)
+                    & gains.ge(margin)
+                )
+                candidate = self._candidate[row_index, :end]
+                streak = self._streak[row_index, :end]
+                same = candidate.eq(guesses) & self._trusted[row_index, :end].eq(active)
+                streak.copy_(torch.where(strong, torch.where(same, streak + 1, 1), 0))
+                candidate.copy_(torch.where(strong, guesses, -1))
+                self._trusted[row_index, :end].copy_(active)
+                ready = strong & streak.ge(self.config.correction_steps)
+                positions = torch.nonzero(ready[:stop]).flatten()
+                if positions.numel() and boundaries.numel() and stop >= 2 and bool(
+                    active.ne(decoder.mask_id).all()
+                ):
+                    # A stable shifted suffix supports a local splice. Never
+                    # count an unconfirmed substitution as an edit start.
+                    proposal = logits[row_index, :-1, :decoder.vocab_size].argmax(dim=-1)
+                    proposal[:end] = guesses
+                    edit = CIDDiffusionScheduler(
+                        decoder.mask_id, decoder.eos_id
+                    )._structural_display_edit(
+                        row[:-1], proposal, gains.masked_fill(~ready, -torch.inf),
+                        eos_position=stop, revision_fraction=revision_fraction,
+                        revision_margin=margin,
+                    )
+                    if edit is not None:
+                        start, delete_count, inserted = edit
+                        width = max(delete_count, len(inserted))
+                        if start + width <= end and bool(ready[start : start + width].all()):
+                            prefix = active.tolist()
+                            updated = [*prefix[:start], *inserted, *prefix[start + delete_count:]]
                             revised[:-1] = decoder.mask_id
-                            revised[:len(updated)] = torch.tensor(
-                                updated, device=row.device, dtype=row.dtype
-                            )
+                            revised[:len(updated)] = row.new_tensor(updated)
                             self._trusted[row_index].fill_(-1)
                             self._candidate[row_index].fill_(-1)
                             self._streak[row_index].zero_()
                             deferred_rows.add(row_index)
                             continue
-                    # The old answer may have converged while waiting for a tool.
-                    # Keep the prefix editable and reopen its completion boundary.
-                    stop = int(previous_eos[0])
+                if positions.numel():
+                    visible = int(active[:stop].ne(decoder.mask_id).sum())
+                    budget = max(1, math.ceil(visible * revision_fraction))
+                    order = gains[positions].argsort(descending=True, stable=True)
+                    revised[positions[order[:budget]]] = decoder.mask_id
+                    deferred_rows.add(row_index)
+                if boundaries.numel() and bool(ready[stop]):
                     revised[stop:-1] = decoder.mask_id
-                    self._trusted[row_index, stop:] = -1
-                    self._candidate[row_index, stop:] = -1
-                    self._streak[row_index, stop:] = 0
                     deferred_rows.add(row_index)
-
-                visible = torch.nonzero(
-                    (row[:-1] != decoder.mask_id) & (row[:-1] != decoder.eos_id),
-                    as_tuple=False,
-                ).flatten()
-                if not visible.numel() or revision_fraction == 0.0:
-                    continue
-                # Native filtering is identical to the confidence-reveal path.
-                scores = logits[row_index, visible, :decoder.vocab_size].float().clone()
-                if decoder.special_ids:
-                    scores[:, decoder.special_ids] = -torch.inf
-                probabilities = scores.softmax(dim=-1)
-                proposed_prob, guesses = probabilities.max(dim=-1)
-                current_prob = probabilities.gather(-1, row[visible, None]).squeeze(-1)
-                gains = proposed_prob - current_prob
-                changes = (
-                    (guesses != row[visible])
-                    & (proposed_prob >= self.config.correction_probability)
-                    & (gains >= max(revision_margin, self.config.correction_gain))
-                )
-                candidates = []
-                for index, pos_tensor in enumerate(visible):
-                    pos = int(pos_tensor)
-                    if not bool(changes[index]):
-                        self._candidate[row_index, pos] = -1
-                        self._streak[row_index, pos] = 0
-                        self._trusted[row_index, pos] = int(row[pos])
-                        continue
-                    guess = int(guesses[index])
-                    if int(self._candidate[row_index, pos]) == guess:
-                        self._streak[row_index, pos] += 1
-                    else:
-                        self._candidate[row_index, pos] = guess
-                        self._streak[row_index, pos] = 1
-                    required = 1 if self._evidence_changed else self.config.correction_steps
-                    if int(self._streak[row_index, pos]) >= required:
-                        candidates.append((float(gains[index]), pos))
-                budget = max(1, math.ceil(visible.numel() * revision_fraction))
-                for _, pos in sorted(candidates, reverse=True)[:budget]:
-                    revised[pos] = decoder.mask_id
-                    self._trusted[row_index, pos] = -1
-                    self._candidate[row_index, pos] = -1
-                    self._streak[row_index, pos] = 0
-                    deferred_rows.add(row_index)
-            self._evidence_changed = False
             filled = decoder.refine(
                 result,
                 logits,

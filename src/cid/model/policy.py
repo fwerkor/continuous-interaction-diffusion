@@ -311,7 +311,10 @@ class ILLaDANeuralPolicy:
                 display=self.scheduler.initial_display(len(context.display.token_ids)),
             )
         diffusion_step = context.diffusion_step
-        self.display_revision_controller.observe_context(context)
+        if self.native_decoder is not None:
+            self.display_revision_controller.observe_native_step(context.step)
+        else:
+            self.display_revision_controller.observe_context(context)
         batch = self.tensorizer(
             context,
             generator=self.generator,
@@ -341,6 +344,7 @@ class ILLaDANeuralPolicy:
                     revision_fraction=self.config.display_revision_fraction,
                     revision_margin=self.config.display_revision_margin,
                     repetition_score_multiplier=self.config.display_repetition_score_multiplier,
+                    max_reveals_per_step=self.config.display_max_reveals_per_step or 2,
                 )
                 return self.materializer.materialize(
                     output,

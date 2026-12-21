@@ -103,8 +103,13 @@ class LFMNativeDisplayDecoder:
             # budget is a pure throughput knob: it never changes the forward
             # graph, so neutral-state parity with the frozen backbone is
             # unaffected (only the confidence ranking is consulted).
+            # Only the first unresolved position can close a complete prefix.
+            # Leave later EOS predictions masked until a new forward sees that prefix.
+            confidences[1:].masked_fill_(guesses[1:].eq(self.eos_id), -1.0)
             budget = min(int(max_reveals_per_step), int(confidences.numel()))
             for slot in torch.argsort(confidences, descending=True)[:budget].tolist():
+                if confidences[slot] < 0:
+                    break
                 position = int(positions[slot])
                 if int(row[position]) != self.mask_id:
                     continue
@@ -115,16 +120,9 @@ class LFMNativeDisplayDecoder:
                     continue
                 guess = int(guesses[slot])
                 if guess == self.eos_id:
-                    # The pretrained model normally terminates with lexical
-                    # [/Answer]. Treat an explicit EOS as a stop only when its
-                    # preceding Display prefix has completely resolved.
-                    if not bool(row[:position].eq(self.mask_id).any()):
-                        row[position:-1] = self.mask_id
-                        row[position] = self.eos_id
-                        continue
-                    # Avoid an early structural CID EOS while prefix MASKs remain.
-                    candidates[slot, self.eos_id] = -torch.inf
-                    guess = int(candidates[slot].argmax())
+                    row[position:-1] = self.mask_id
+                    row[position] = self.eos_id
+                    break
                 row[position] = guess
                 self._stop_at_native_marker(row)
         return result

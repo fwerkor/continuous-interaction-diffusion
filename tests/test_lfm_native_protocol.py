@@ -262,7 +262,7 @@ def test_native_visible_revision_requires_stable_confident_alternative() -> None
     assert revised.tolist() == [[20, 30, 22, 7, 16, 7]]
 
 
-def test_native_tool_evidence_reopens_finished_answer_and_corrects_prefix() -> None:
+def test_native_prefix_and_eos_require_persistent_confident_changes() -> None:
     from cid.model.display_revision import DisplayRevisionController
 
     decoder = LFMNativeDisplayDecoder(NativeTokenizer(), mask_id=16, eos_id=7)
@@ -273,9 +273,13 @@ def test_native_tool_evidence_reopens_finished_answer_and_corrects_prefix() -> N
     assert torch.equal(_native_revision(controller, decoder, display, same), display)
     controller.observe_evidence(step=1, facts_revision=1, percepts=(("tool", 1),))
     changed = _revision_logits(display, 20, 30, 22, 23)
+    for step in range(1, 8):
+        controller.observe_native_step(step)
+        assert torch.equal(_native_revision(controller, decoder, display, changed), display)
+    controller.observe_native_step(8)
     reopened = _native_revision(controller, decoder, display, changed)
     assert reopened.tolist() == [[20, 16, 16, 16, 16, 7]]
-    controller.observe_evidence(step=2, facts_revision=1, percepts=(("tool", 1),))
+    controller.observe_native_step(9)
     refined = _native_revision(controller, decoder, reopened, changed)
     assert refined[0, 1] == 30
     assert refined[0, -1] == 7
@@ -312,6 +316,13 @@ def test_native_tool_evidence_supports_gated_splice(old_tokens, proposals, expec
     display = torch.tensor([old_tokens])
     controller.observe_evidence(step=0, facts_revision=0)
     controller.observe_evidence(step=1, facts_revision=1, percepts=("new-tool",))
+    for step in range(1, 8):
+        controller.observe_native_step(step)
+        assert torch.equal(
+            _native_revision(controller, decoder, display, _revision_logits(display, *proposals)),
+            display,
+        )
+    controller.observe_native_step(8)
     revised = _native_revision(
         controller, decoder, display, _revision_logits(display, *proposals)
     )
@@ -353,3 +364,37 @@ def test_native_can_fill_remasked_position_before_accepted_eos() -> None:
     display = torch.tensor([[20, 16, 22, 7, 16, 7]])
     filled = decoder.refine(display, _revision_logits(display, 20, 30, 22))
     assert filled.tolist() == [[20, 30, 22, 7, 16, 7]]
+
+
+@pytest.mark.parametrize("alternative", [False, True])
+def test_percept_churn_never_forces_native_reopen(alternative):
+    from cid.model.display_revision import DisplayRevisionController
+
+    decoder = LFMNativeDisplayDecoder(NativeTokenizer(), mask_id=16, eos_id=7)
+    controller = DisplayRevisionController()
+    display = torch.tensor([[20, 21, 7, 16, 16, 7]])
+    for step in range(18):
+        controller.observe_evidence(step=step, facts_revision=0, percepts=(("tool", step),))
+        logits = _revision_logits(display, 20, 21, 7)
+        if alternative:
+            logits[0, 2, 30] = 12.5  # better than EOS, but below 98%
+        assert torch.equal(_native_revision(controller, decoder, display, logits), display)
+
+
+def test_native_confident_eos_can_move_without_new_evidence():
+    from cid.model.display_revision import DisplayRevisionController
+
+    decoder = LFMNativeDisplayDecoder(NativeTokenizer(), mask_id=16, eos_id=7)
+    controller = DisplayRevisionController()
+    display = torch.tensor([[20, 21, 7, 16, 16, 7]])
+    for step in range(16):
+        controller.observe_native_step(step % 4)
+        logits = _revision_logits(display, 20, 21, 30 + step % 2)
+        assert torch.equal(_native_revision(controller, decoder, display, logits), display)
+    for step in range(8):
+        controller.observe_native_step(step)
+        logits = _revision_logits(display, 20, 21, 30, 7)
+        result = _native_revision(controller, decoder, display, logits)
+        if step < 7:
+            assert torch.equal(result, display)
+    assert result.tolist() == [[20, 21, 16, 16, 16, 7]]

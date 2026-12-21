@@ -1799,11 +1799,7 @@ class CIDTrainer:
         revision_controller = None
         if self.tensorizer.adapter.config.backbone_protocol == "lfm-native":
             revision_controller = sample.display_revision_controller or DisplayRevisionController()
-            revision_controller.observe_evidence(
-                step=sample.target_step,
-                facts_revision=sample.promoted_fact_texts,
-                percepts=sample.replay_observation_steps,
-            )
+            revision_controller.observe_native_step(sample.target_step)
             display_ids = revision_controller.refine_native_display(
                 self.tensorizer.native_decoder,
                 previous_display_ids,
