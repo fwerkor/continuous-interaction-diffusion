@@ -64,9 +64,11 @@ def materialize_v14(base: Path, release: Path, output: Path, validation: Path) -
                 })
         with train_tmp.open("rb") as src:
             copy_checked(src, None, manifest["training"])
-        with gzip.open(release / "training-run-validation.jsonl.gz", "rb") as src:
-            with val_tmp.open("wb") as dst:
-                copy_checked(src, dst, manifest["validation"])
+        with (
+            gzip.open(release / "training-run-validation.jsonl.gz", "rb") as src,
+            val_tmp.open("wb") as dst,
+        ):
+            copy_checked(src, dst, manifest["validation"])
         train_tmp.replace(output)
         val_tmp.replace(validation)
     print(f"materialized {manifest['training']['examples']} training and "
@@ -91,7 +93,8 @@ def main() -> None:
     v13_inputs = [args.base, args.v13_dir / "manifest.json"]
     v13_manifest = json.loads((args.v13_dir / "manifest.json").read_text())
     v13_inputs.extend(args.v13_dir / name for name in v13_manifest["files"])
-    if {p.resolve() for p in v13_inputs} & {args.output.resolve(), args.validation_output.resolve()}:
+    outputs = {args.output.resolve(), args.validation_output.resolve()}
+    if {p.resolve() for p in v13_inputs} & outputs:
         parser.error("refusing to overwrite an original input")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=args.output.parent) as td:

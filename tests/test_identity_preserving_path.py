@@ -414,7 +414,8 @@ def test_native_neutral_display_loss_has_no_spurious_allocation_gradient() -> No
     native_logits = result.display_logits.detach().clone()
     # Explicit zero dependency lets us backpropagate to a trainable anchor;
     # no allocation/Display correction parameter should get a gradient.
-    loss = result.display_logits.float().square().mean() + 0.0 * adapter.identity_path.display_gate.sum()
+    loss = result.display_logits.float().square().mean()
+    loss = loss + 0.0 * adapter.identity_path.display_gate.sum()
     loss.backward()
     assert adapter.output_heads.allocation_head.weight.grad is None
     assert adapter.output_heads.allocation_head.bias.grad is None
@@ -428,11 +429,12 @@ def test_native_neutral_display_loss_has_no_spurious_allocation_gradient() -> No
 
 
 def test_native_language_sft_trains_display_without_thought_targets() -> None:
+    from test_stage_ab_language_mix import ToyTokenizer
+
     from cid.data import TrajectoryExample
     from cid.model.encoding import ILLaDATextEncoder
     from cid.model.losses import cid_loss
     from cid.model.training import ILLaDATrajectoryTensorizer
-    from test_stage_ab_language_mix import ToyTokenizer
 
     class NativeToyTokenizer(ToyTokenizer):
         all_special_ids = (0, 7, 16)
