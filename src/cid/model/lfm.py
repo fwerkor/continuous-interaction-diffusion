@@ -26,7 +26,16 @@ class LFMCIDAdapter(ILLaDACIDAdapter):
         if model_name_or_path == LFM2_DIFFUSION_350M:
             from_pretrained_kwargs.setdefault("revision", LFM2_DIFFUSION_350M_REVISION)
         from_pretrained_kwargs.setdefault("attn_implementation", "sdpa")
-        backbone = AutoModelForMaskedLM.from_pretrained(
+        loader = AutoModelForMaskedLM
+        if config and config.backbone_protocol == "lfm-native" and (
+            config.interaction_architecture == "joint"
+        ):
+            # Use the same padding-aware convolutions as unified CID checkpoints.
+            from cid.model.lfm_bidirectional import Lfm2BidirectionalForMaskedLM
+
+            loader = Lfm2BidirectionalForMaskedLM
+            from_pretrained_kwargs.pop("trust_remote_code", None)
+        backbone = loader.from_pretrained(
             model_name_or_path,
             **from_pretrained_kwargs,
         )

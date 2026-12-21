@@ -51,13 +51,14 @@ def _native_adapter():
     ).eval()
 
 
-def test_native_requires_identity_path_and_preallocated_display() -> None:
-    with pytest.raises(ValueError, match="identity-preserving"):
-        ILLaDACIDConfig(backbone_protocol="lfm-native")
+@pytest.mark.parametrize("architecture", ["joint", "identity-preserving"])
+def test_native_requires_preallocated_display(architecture) -> None:
+    config = ILLaDACIDConfig(backbone_protocol="lfm-native", interaction_architecture=architecture)
+    assert config.display_initialization == "preallocated"
     with pytest.raises(ValueError, match="preallocated"):
         ILLaDACIDConfig(
             backbone_protocol="lfm-native",
-            interaction_architecture="identity-preserving",
+            interaction_architecture=architecture,
             display_initialization="window",
         )
 

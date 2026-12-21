@@ -16,6 +16,7 @@ from cid.model.ar import (
 )
 from cid.model.components import CIDExternalFusion, CIDOutputHeads
 from cid.model.identity_path import IdentityPreservingPath
+from cid.model.native_joint import NativeJointPath
 from cid.model.tensors import CIDTensorBatch, CIDTensorOutput, live_slot_occupancy
 
 ILLADA_8B_BASE = "GSAI-ML/iLLaDA-8B-Base"
@@ -692,15 +693,12 @@ class ILLaDACIDConfig:
             raise ValueError("semantic_head_version must be 1 or 2")
         if self.interaction_architecture not in {"joint", "identity-preserving"}:
             raise ValueError("interaction_architecture must be joint or identity-preserving")
-        if (
-            self.backbone_protocol == "lfm-native"
-            and self.interaction_architecture != "identity-preserving"
-        ):
-            raise ValueError("lfm-native protocol requires identity-preserving architecture")
         if self.display_initialization is None:
             object.__setattr__(
                 self, "display_initialization",
-                "preallocated" if self.interaction_architecture == "identity-preserving"
+                "preallocated"
+                if self.backbone_protocol == "lfm-native"
+                or self.interaction_architecture == "identity-preserving"
                 else "legacy",
             )
         if self.display_initialization not in {"legacy", "window", "preallocated"}:
@@ -796,22 +794,34 @@ class ILLaDACIDAdapter(nn.Module):
         if self.d_model % num_heads:
             raise ValueError("backbone hidden size must be divisible by its attention head count")
 
-        self.channel_embedding = nn.Embedding(3, self.d_model)
-        self.role_projection = nn.Linear(self.config.num_roles, self.d_model, bias=False)
-        self.lifecycle_projection = nn.Linear(
-            self.config.num_lifecycles, self.d_model, bias=False
-        )
-        self.scalar_projection = nn.Linear(2, self.d_model, bias=False)
-        self.occupancy_projection = nn.Linear(1, self.d_model, bias=False)
-        self.display_noise_projection = nn.Linear(1, self.d_model, bias=False)
-        self.external_fusion = CIDExternalFusion(
-            self.d_model,
-            num_heads,
-            dropout=self.config.external_dropout,
-            normalize_output=False,
-            gate_init_bias=-6.0,
-            zero_output_init=True,
-        )
+        self.native_joint = None
+        if self.config.backbone_protocol == "lfm-native" and (
+            self.config.interaction_architecture == "joint"
+        ):
+            self.native_joint = NativeJointPath(self.config, self.d_model)
+        else:
+            self.channel_embedding = nn.Embedding(3, self.d_model)
+            self.role_projection = nn.Linear(self.config.num_roles, self.d_model, bias=False)
+            self.lifecycle_projection = nn.Linear(
+                self.config.num_lifecycles, self.d_model, bias=False
+            )
+            self.scalar_projection = nn.Linear(2, self.d_model, bias=False)
+            self.occupancy_projection = nn.Linear(1, self.d_model, bias=False)
+            self.display_noise_projection = nn.Linear(1, self.d_model, bias=False)
+            self.external_fusion = CIDExternalFusion(
+                self.d_model,
+                num_heads,
+                dropout=self.config.external_dropout,
+                normalize_output=False,
+                gate_init_bias=-6.0,
+                zero_output_init=True,
+            )
+            nn.init.zeros_(self.channel_embedding.weight)
+            nn.init.zeros_(self.role_projection.weight)
+            nn.init.zeros_(self.lifecycle_projection.weight)
+            nn.init.zeros_(self.scalar_projection.weight)
+            nn.init.zeros_(self.occupancy_projection.weight)
+            nn.init.zeros_(self.display_noise_projection.weight)
         self.output_heads = CIDOutputHeads(
             d_model=self.d_model,
             num_roles=self.config.num_roles,
@@ -836,12 +846,6 @@ class ILLaDACIDAdapter(nn.Module):
             ) if self.config.interaction_architecture == "identity-preserving" else None
         )
 
-        nn.init.zeros_(self.channel_embedding.weight)
-        nn.init.zeros_(self.role_projection.weight)
-        nn.init.zeros_(self.lifecycle_projection.weight)
-        nn.init.zeros_(self.scalar_projection.weight)
-        nn.init.zeros_(self.occupancy_projection.weight)
-        nn.init.zeros_(self.display_noise_projection.weight)
         nn.init.zeros_(self.output_heads.thought_delta.weight)
         nn.init.zeros_(self.output_heads.thought_delta.bias)
         self._place_cid_modules_with_embeddings()
@@ -1133,6 +1137,8 @@ class ILLaDACIDAdapter(nn.Module):
         )
 
     def forward(self, batch: CIDTensorBatch) -> CIDTensorOutput:
+        if self.native_joint is not None:
+            return self.native_joint(self, batch)
         if self.identity_path is not None:
             return self.identity_path(self, batch)
         batch_size, thought_slots, prompt_length, display_length = self._validate_batch(batch)
@@ -1480,6 +1486,8 @@ class ILLaDACIDAdapter(nn.Module):
         return torch.cat((thought_positions, prompt_positions, display_positions), dim=1)
 
     def _cid_modules(self) -> tuple[nn.Module, ...]:
+        if self.native_joint is not None:
+            return self.native_joint, self.output_heads
         return (
             self.channel_embedding,
             self.role_projection,

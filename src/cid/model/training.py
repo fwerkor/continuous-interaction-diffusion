@@ -3946,7 +3946,11 @@ class ILLaDATrajectoryTensorizer:
                 )
             input_retired_at = rollout_state.retired_at
 
-        if language_only and self.adapter.config.backbone_protocol == "lfm-native":
+        if (
+            language_only
+            and self.adapter.config.backbone_protocol == "lfm-native"
+            and self.adapter.identity_path is not None
+        ):
             # The frozen native path needs an occupied context for Display CE
             # to reach its conditional correction. Use request-only semantic
             # inputs, varying state geometry without inventing factual Thought.

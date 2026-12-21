@@ -17,6 +17,8 @@ None) and runs the kernel non-causally via `Lfm2Attention.is_causal = False`,
 yielding outputs equivalent to the unpadded forward.
 """
 
+from types import MethodType
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -28,7 +30,6 @@ from transformers.models.lfm2.modeling_lfm2 import (
     Lfm2Model,
     Lfm2PreTrainedModel,
     Lfm2ShortConv,
-    apply_mask_to_padding_states,
 )
 
 
@@ -78,7 +79,15 @@ def _noncausal_shortconv_forward(
     attention_mask: torch.Tensor | None = None,
     **kwargs,
 ) -> torch.Tensor:
-    x = apply_mask_to_padding_states(hidden_states, attention_mask)
+    # SDPA supplies a broadcast or square additive mask, FA2 a 2-D keep
+    # mask. Clear padding at *each* convolution, also for singleton batches.
+    x = hidden_states
+    if attention_mask is not None:
+        valid = (
+            attention_mask[:, 0, 0, :].eq(0)
+            if attention_mask.ndim == 4 else attention_mask.bool()
+        )
+        x = x.masked_fill(~valid.unsqueeze(-1), 0)
 
     BCx = self.in_proj(x).transpose(-1, -2)
     B, C, x = BCx.chunk(3, dim=-2)
@@ -129,6 +138,10 @@ def _set_attention_noncausal(model) -> None:
     for module in model.modules():
         if isinstance(module, Lfm2Attention):
             module.is_causal = False
+        elif isinstance(module, Lfm2ShortConv):
+            # Checkpoint remote code can rebind the class methods after import.
+            # Keep this instance on the padding-aware implementation.
+            module.forward = MethodType(_noncausal_shortconv_forward, module)
 
 
 class Lfm2BidirectionalModel(Lfm2Model):

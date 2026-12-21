@@ -4864,7 +4864,7 @@ def main() -> None:
     train.add_argument(
         "--display-initialization",
         choices=("legacy", "window", "preallocated"), default=None,
-        help="Default: preallocated for identity-preserving, legacy for joint",
+        help="Default: preallocated for lfm-native or identity-preserving, otherwise legacy",
     )
     train.add_argument("--identity-initial-mask-tokens", type=int, default=8)
     train.add_argument(
@@ -5042,7 +5042,7 @@ def main() -> None:
     train_full.add_argument(
         "--display-initialization",
         choices=("legacy", "window", "preallocated"), default=None,
-        help="Default: preallocated for identity-preserving, legacy for joint",
+        help="Default: preallocated for lfm-native or identity-preserving, otherwise legacy",
     )
     train_full.add_argument("--identity-initial-mask-tokens", type=int, default=8)
     train_full.add_argument(
