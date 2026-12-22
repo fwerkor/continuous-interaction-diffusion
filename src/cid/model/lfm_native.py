@@ -167,13 +167,14 @@ class LFMNativeDisplayDecoder:
                     ):
                         token = other
                         cost = 0
-                # Do not seed an empty canvas with a comma/colon run.
-                if (
-                    not chosen and callable(getattr(self.tokenizer, "decode", None))
-                    and self.tokenizer.decode([token]).strip() in {",", ":", "，", "："}
-                ):
-                    content = self.tokenizer.decode([t for t in visible if t != self.mask_id])
-                    gap = not content.strip(" ,:，：\n\t")
+                # Do not let a punctuation-only canvas reinforce itself.
+                # Keep a single sentence terminator eligible out of order.
+                if callable(getattr(self.tokenizer, "decode", None)):
+                    piece = self.tokenizer.decode([token]).strip()
+                    if piece and not piece.strip(".,:!?，。！？："):
+                        content = self.tokenizer.decode([t for t in visible if t != self.mask_id])
+                        if not content.strip(" .,:!?，。！？：\n\t"):
+                            gap = bool(content.strip()) or piece not in ".!?。！？"
                 if gap or cost:
                     if deferred is None:
                         deferred = (pos, token)

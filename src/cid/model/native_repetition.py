@@ -153,7 +153,7 @@ def compact_loops(text: str) -> str:
         text = re.sub(r"\b([a-zA-Z]{3,})(?:[.,:!?]+ +\1\b){2,}", r"\1", text)
         text = re.sub(r"\b([A-Za-z]{2,8}?)\1{3,}\b", r"\1", text)
         text = re.sub(r"([,:])\1{3,}", r"\1", text)
-        text = re.sub(r"\.{5,}", "...", text)
+        text = re.sub(r"\.(?:[ \t]*\.){4,}", "...", text)
     text = _DOUBLE.sub(_collapse_word, text)
     words = list(_WORD.finditer(text))
     if len(words) < 4:
@@ -170,6 +170,8 @@ def compact_loops(text: str) -> str:
     while i < len(words):
         for period in range(1, min(24, (len(words) - i) // 2) + 1):
             copies = 4 if period <= 2 else 3
+            if period == 2 and ":" in (units[i][1], units[i + 1][1]):
+                copies = 3
             if period >= 3 and (
                 units[i + period - 1][1] in {".", "!", "?", "。", "！", "？", ","}
                 or (i and i + 2 * period < len(words))

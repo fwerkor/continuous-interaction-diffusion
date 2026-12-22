@@ -119,3 +119,15 @@ def test_early_answer_marker_does_not_disable_prose_checks_or_close_holes():
     assert reveal(
         [0, 0, 0, 14, 1], {0: {15: 12}, 1: {5: 9, 4: 6}, 2: {3: 8, 4: 6}}
     ) == [0, 5, 3, 14, 1]
+
+
+def test_spaced_punctuation_run_and_colon_delimited_cycle():
+    compact = repetition.compact_loops
+    assert compact("Start. .. .. . . . Done.") == "Start... Done."
+    assert compact("sky: blue sky: blue sky: blue. Done.") == "sky: blue. Done."
+    assert compact("Wait... Really?") == "Wait... Really?"
+    assert compact("1. 2. 3. 4. 5.") == "1. 2. 3. 4. 5."
+    # One period can establish the end. More must wait for actual words.
+    assert reveal([0, 0, 0, 1], {0: {5: 4, 2: 3}, 1: {17: 8, 4: 6}, 2: {17: 11}}) == [
+        5, 0, 17, 1,
+    ]
