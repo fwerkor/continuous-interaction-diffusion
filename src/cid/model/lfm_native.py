@@ -7,16 +7,14 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from .native_repetition import compact_loops, repeat_cost, safe_alternative
+from .native_repetition import compact_loops, pending_collision, repeat_cost, safe_alternative
 
 
 class LFMNativeDisplayDecoder:
     """Native confidence reveal with a private CID EOS boundary.
 
-    ``max_reveals_per_step`` defaults to 2: measured on 31 prompts it halves the
-    forward-pass count (1.15 -> 0.59 forwards per output token) with unchanged
-    output length and zero repetition loops, while 4+ degrades conditional
-    independence between simultaneously revealed positions.
+    Nearby competing proposals can be deferred for a fresh forward.
+    Each pass commits at least one eligible position and at most the budget.
 
     The physical last Display cell is a CID-only sentinel, excluded from the
     native model forward. All other cells match LiquidAI's masked-LM canvas.
@@ -27,9 +25,7 @@ class LFMNativeDisplayDecoder:
         self, tokenizer: Any, *, mask_id: int, eos_id: int, loop_repair_enabled: bool = True
     ) -> None:
         self.tokenizer = tokenizer
-        self.loop_repair_enabled = loop_repair_enabled and callable(
-            getattr(tokenizer, "decode", None)
-        )
+        self.loop_repair_enabled = loop_repair_enabled
         self.mask_id = int(mask_id)
         self.eos_id = int(eos_id)
         self.vocab_size = len(tokenizer)
@@ -63,7 +59,7 @@ class LFMNativeDisplayDecoder:
     def _repair_completed(self, row: Tensor) -> None:
         ids = row.tolist()
         ids = ids[:ids.index(self.eos_id)]
-        if self.mask_id in ids or len(ids) < 4:
+        if self.mask_id in ids or len(ids) < 4 or not hasattr(self.tokenizer, "decode"):
             return
         text = self.tokenizer.decode(ids)
         # A saturated answer can end with a dangling closing tag. Its
@@ -106,79 +102,88 @@ class LFMNativeDisplayDecoder:
             raise ValueError("native decoder requires a terminal CID EOS sentinel")
         repair = self.loop_repair_enabled and repetition_score_multiplier < 1.0
         result = display.clone()
-        for b in range(display.shape[0]):
-            row = result[b]
-            boundary = torch.nonzero(row[:-1].eq(self.eos_id), as_tuple=False).flatten()
-            active_stop = int(boundary[0]) if boundary.numel() else row.numel() - 1
-            # A reopened token before an accepted EOS remains editable. Only
-            # a fully resolved prefix is complete.
-            positions = torch.nonzero(row[:active_stop].eq(self.mask_id), as_tuple=False).flatten()
-            if not positions.numel():
-                self._stop_at_native_marker(row)
-                if repair:
-                    self._repair_completed(row)
-                continue
-            # Match LiquidAI's reference: mask out beyond-tokenizer vocabulary,
-            # allow EOS, suppress every other registered special token.
-            candidates = logits[b, positions, :self.vocab_size].float().clone()
-            if self.special_ids:
-                candidates[:, self.special_ids] = -torch.inf
-            if repetition_score_multiplier < 1.0:
-                # Nonmonotonic reveal: only discourage overused token types,
-                # regardless of the order in which their positions were filled.
-                visible = row[:active_stop]
-                visible = visible[(visible != self.mask_id) & (visible != self.eos_id)]
-                if visible.numel():
-                    counts = torch.bincount(visible, minlength=self.vocab_size)
-                    repeated = (counts - 1).clamp_min(0).clamp_max(5)
-                    candidates += repeated.to(candidates.dtype)[None] * torch.log(
-                        candidates.new_tensor(repetition_score_multiplier)
-                    )
-            probs = candidates.softmax(dim=-1)
-            confidences, guesses = probs.max(dim=-1)
-            # Reveal up to ``max_reveals_per_step`` positions per model forward,
-            # highest native confidence first. The reference decoder reveals
-            # exactly one, which forces a forward pass per generated token. This
-            # budget is a pure throughput knob: it never changes the forward
-            # graph, so neutral-state parity with the frozen backbone is
-            # unaffected (only the confidence ranking is consulted).
-            # Only the first unresolved position can close a complete prefix.
-            # Leave later EOS predictions masked until a new forward sees that prefix.
-            confidences[1:].masked_fill_(guesses[1:].eq(self.eos_id), -1.0)
-            budget = min(int(max_reveals_per_step), int(confidences.numel()))
-            visible_ids = row[:active_stop].tolist() if repair else []
-            for slot in torch.argsort(confidences, descending=True)[:budget].tolist():
-                if confidences[slot] < 0:
-                    break
-                position = int(positions[slot])
-                if int(row[position]) != self.mask_id:
-                    continue
-                # Do not fill past a boundary accepted earlier in this call, so
-                # a batched reveal can never resurrect MASKs after a real EOS.
-                boundary = torch.nonzero(row[:-1].eq(self.eos_id), as_tuple=False).flatten()
-                if boundary.numel() and position > int(boundary[0]):
-                    continue
-                guess = int(guesses[slot])
-                if repair and guess != self.eos_id:
-                    # Check both neighbors, including earlier reveals from
-                    # this forward. Don't force a third choice between repeats.
-                    cost = repeat_cost(visible_ids, position, guess, self.tokenizer)
-                    if cost:
-                        candidates[slot, guess] += cost * math.log(repetition_score_multiplier)
-                        if self.mask_id in visible_ids[:position]:
-                            candidates[slot, self.eos_id] = -torch.inf
-                        alternate = int(candidates[slot].argmax())
-                        if alternate == self.eos_id or safe_alternative(
-                            visible_ids, position, alternate, self.tokenizer
-                        ):
-                            guess = alternate
-                    visible_ids[position] = guess
-                if guess == self.eos_id:
-                    row[position:-1] = self.mask_id
-                    row[position] = self.eos_id
-                    break
-                row[position] = guess
-                self._stop_at_native_marker(row)
+        for b, row in enumerate(display.tolist()):
+            stop = row.index(self.eos_id)
+            visible = row[:stop]
+            positions = [p for p, t in enumerate(visible) if t == self.mask_id]
+            if positions:
+                candidates = logits[b, positions, :self.vocab_size].float().clone()
+                if self.special_ids:
+                    candidates[:, self.special_ids] = -torch.inf
+                updates = self._select(
+                    visible, positions, candidates, max_reveals_per_step,
+                    repetition_score_multiplier if repair else 1.0,
+                )
+                for pos, token in updates:
+                    if token == self.eos_id:
+                        result[b, pos:-1] = self.mask_id
+                    result[b, pos] = token
+            self._stop_at_native_marker(result[b])
             if repair:
-                self._repair_completed(row)
+                self._repair_completed(result[b])
         return result
+
+    def _select(
+        self, visible: list[int], positions: list[int], scores: Tensor, budget: int,
+        multiplier: float,
+    ) -> list[tuple[int, int]]:
+        """Greedy joint reveal. Defer unresolved collisions for a fresh forward."""
+        confidence, guesses = scores.softmax(-1).max(-1)
+        # Rank by the unmodified model distribution. A frequency penalty
+        # before softmax can promote a repeat by downweighting its rivals.
+        confidence[1:].masked_fill_(guesses[1:].eq(self.eos_id), -1.0)
+        order = confidence.argsort(descending=True)
+        ranked = torch.stack((order, guesses[order]), dim=1).tolist()
+        chosen = []
+        deferred = None
+        # A native terminator often appears before the answer. Keep it
+        # out of prose checks without committing EOS across any holes.
+        if multiplier < 1.0:
+            for i, token in enumerate(visible):
+                if (
+                    token == self.stop_ids[0]
+                    and tuple(visible[i:i + len(self.stop_ids)]) == self.stop_ids
+                ):
+                    visible[i:] = [self.mask_id] * (len(visible) - i)
+                    break
+        for slot, token in ranked:
+            pos = positions[slot]
+            if token == self.eos_id:
+                if slot == 0:
+                    chosen.append((pos, token))
+                    return chosen
+                break
+            if multiplier < 1.0:
+                # Include tentative writes from this pass in every check.
+                gap = pending_collision(visible, pos, token, self.mask_id, self.tokenizer)
+                cost = repeat_cost(visible, pos, token, self.tokenizer, self.mask_id)
+                if cost and not gap:
+                    scores[slot, token] += cost * math.log(multiplier)
+                    # A logit penalty must never induce an early stop.
+                    scores[slot, self.eos_id] = -torch.inf
+                    other = int(scores[slot].argmax())
+                    if other != token and safe_alternative(
+                        visible, pos, other, self.tokenizer, self.mask_id
+                    ):
+                        token = other
+                        cost = 0
+                # Do not seed an empty canvas with a comma/colon run.
+                if (
+                    not chosen and callable(getattr(self.tokenizer, "decode", None))
+                    and self.tokenizer.decode([token]).strip() in {",", ":", "，", "："}
+                ):
+                    content = self.tokenizer.decode([t for t in visible if t != self.mask_id])
+                    gap = not content.strip(" ,:，：\n\t")
+                if gap or cost:
+                    if deferred is None:
+                        deferred = (pos, token)
+                    continue
+            visible[pos] = token
+            chosen.append((pos, token))
+            if len(chosen) == budget:
+                return chosen
+        # A new forward can resolve an ambiguous pair without inventing a
+        # word. If nothing else can move, make progress on one position.
+        if not chosen and deferred is not None:
+            chosen.append(deferred)
+        return chosen
