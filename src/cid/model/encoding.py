@@ -288,6 +288,27 @@ class ILLaDATextEncoder:
             dim=-1,
         )
 
+    def thought_tokens(self, text: str, width: int, eos: int) -> tuple[int, ...]:
+        if not width:
+            return ()
+        ids = self.tokenizer.encode(text, add_special_tokens=False)
+        if len(ids) >= width:
+            # Preserve both the introduction and the conclusion for long cells.
+            left = width // 2
+            ids = ids[:left] + ids[len(ids) - (width - 1 - left):]
+        return (*ids, eos)
+
+    def ordered_percepts(self, texts: tuple[str, ...], width: int) -> Tensor | None:
+        if not width:
+            return None
+        # Use a separate padding value so vocabulary token zero remains valid.
+        limit = 96
+        rows = []
+        for text in texts:
+            ids = self.tokenizer.encode(text + "\n", add_special_tokens=False)[:limit]
+            rows.append(ids + [-1] * (limit - len(ids)))
+        return torch.tensor(rows, dtype=torch.long, device=self.device).view(1, len(rows), limit)
+
     def encode_one(self, text: str, *, detach: bool = False) -> Tensor:
         return self.encode_texts((text,), detach=detach)[0, 0]
 

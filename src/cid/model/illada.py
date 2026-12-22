@@ -662,7 +662,15 @@ class ILLaDACIDConfig:
     identity_allocation_threshold: float = DEFAULT_ALLOCATION_THRESHOLD
     identity_max_allocations_per_step: int = DEFAULT_MAX_ALLOCATIONS_PER_STEP
 
+    thought_tokens: int = 0  # Old checkpoints have summary-only cells.
+
     def __post_init__(self) -> None:
+        if self.thought_tokens < 0 or self.thought_tokens == 1:
+            raise ValueError("thought_tokens must be zero or at least two including EOS")
+        if self.thought_tokens and (
+            self.backbone_protocol != "lfm-native" or self.interaction_architecture != "joint"
+        ):
+            raise ValueError("ordered Thought requires joint lfm-native")
         if self.backbone_protocol not in {"cid", "cid-answer", "lfm-native"}:
             raise ValueError("unsupported CID backbone protocol")
         if self.max_thought_slots <= 0 or self.max_display_tokens <= 0:

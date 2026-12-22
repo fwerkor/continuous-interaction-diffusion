@@ -13,7 +13,7 @@ exec "${PYTHON:-python}" -m torch.distributed.run --standalone --nproc-per-node=
   --data "$TRAIN_DATA" --validation-data "$VAL_DATA" --output-dir "$OUT" \
   --language-sft-data "$LANGUAGE_DATA" --language-sft-token-fraction .20 \
   --language-sft-max-prompt-tokens 1024 --semantic-pooling order-aware-v2 \
-  --thought-capacity 128 --max-display-tokens 1536 --display-canvas-tokens 64 \
+  --thought-capacity 128 --thought-tokens 32 --max-display-tokens 1536 --display-canvas-tokens 64 \
   --epochs 3 --teacher-forcing-epochs 1 --rollout-ramp-epochs 2 --rollout-horizon 3 \
   --rollout-display-repetition-score-multiplier .7 \
   --micro-batch-size 3 --target-global-batch-size 36 --gradient-checkpointing \

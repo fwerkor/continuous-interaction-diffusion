@@ -97,7 +97,7 @@ from cid.state import (
 
 
 def _adapter_config_matches(saved: dict[str, Any], config: Any) -> bool:
-    return {"backbone_protocol": "cid", **saved} == asdict(config)
+    return {"backbone_protocol": "cid", "thought_tokens": 0, **saved} == asdict(config)
 
 CID_NEURAL_CONTRACT_VERSION = 6
 # Bump independently of neural geometry when teacher labels/loss semantics change.
@@ -213,6 +213,7 @@ class CIDRolloutState:
     slot_occupancy: Tensor
     local_noise: Tensor
     display_ids: Tensor
+    thought_ids: Tensor | None = None
     runtime_cell_ids: tuple[str | None, ...] = ()
     next_cell_serial: int = 0
     display_noise_level: float = 1.0
@@ -312,6 +313,14 @@ def collate_training_steps(
 
     batch = CIDTensorBatch(
         thought_semantic=_pad_slot_tensors(tuple(step.batch.thought_semantic for step in steps)),
+        thought_ids=(
+            _pad_slot_tensors(tuple(step.batch.thought_ids for step in steps))
+            if steps[0].batch.thought_ids is not None else None
+        ),
+        percept_ids=(
+            _pad_slot_tensors(tuple(step.batch.percept_ids for step in steps), pad_value=-1)
+            if steps[0].batch.percept_ids is not None else None
+        ),
         role_features=_pad_slot_tensors(tuple(step.batch.role_features for step in steps)),
         uncertainty=_pad_slot_tensors(
             tuple(step.batch.uncertainty for step in steps), pad_value=1.0
@@ -338,6 +347,10 @@ def collate_training_steps(
     targets = CIDTargets(
         thought_semantic=_pad_slot_targets(steps, "thought_semantic"),
         thought_mask=_pad_slot_targets(steps, "thought_mask"),
+        thought_labels=(
+            _pad_slot_targets(steps, "thought_labels", pad_value=-100)
+            if steps[0].targets.thought_labels is not None else None
+        ),
         convergence_targets=_cat_targets(steps, "convergence_targets"),
         allocation_targets=_pad_slot_targets(steps, "allocation_targets"),
         allocation_mask=_pad_slot_targets(steps, "allocation_mask"),
@@ -2060,6 +2073,10 @@ class CIDTrainer:
         self.tensorizer.text_encoder.validate_semantic_state(rollout_semantic)
         return CIDRolloutState(
             thought_semantic=rollout_semantic,
+            thought_ids=(
+                output.thought_ids[batch_index : batch_index + 1, slot_slice].detach()
+                if output.thought_ids is not None else None
+            ),
             role_features=torch.sigmoid(
                 output.role_logits[batch_index : batch_index + 1, slot_slice].float()
             ).detach(),
@@ -4410,19 +4427,14 @@ class ILLaDATrajectoryTensorizer:
             ),
             detach=True,
         )
-        percept_memory = self.text_encoder.encode_texts(
-            tuple(
-                canonical_percept_text(
-                    source=event.source,
-                    value=event.value,
-                    version=event.version,
-                    target_cells=route.target_cells,
-                    target_display=route.target_display,
-                )
-                for (binding, event), route in zip(percept_projections, percept_routes, strict=True)
-            ),
-            detach=True,
+        percept_texts = tuple(
+            canonical_percept_text(
+                source=event.source, value=event.value, version=event.version,
+                target_cells=route.target_cells, target_display=route.target_display,
+            )
+            for (_, event), route in zip(percept_projections, percept_routes, strict=True)
         )
+        percept_memory = self.text_encoder.encode_texts(percept_texts, detach=True)
         percept_cell_slots = (
             {
                 runtime_id: slot
@@ -4498,6 +4510,41 @@ class ILLaDATrajectoryTensorizer:
             dtype=dtype,
             device=device,
         )
+        width = self.adapter.config.thought_tokens
+        if width:
+            mask = self.adapter.mask_token_id
+            batch.percept_ids = self.text_encoder.ordered_percepts(
+                tuple(f"{e.source}: {stable_text(e.value)}" for _, e in percept_projections),
+                width,
+            )
+
+            def encode_cells(cells, fill):
+                storage = torch.full((1, capacity, width), fill, dtype=torch.long)
+                for slot, cell in cells:
+                    ids = self.text_encoder.thought_tokens(
+                        cell.semantic_text, width, self.adapter.eos_token_id
+                    )
+                    storage[0, slot, :len(ids)] = torch.tensor(ids)
+                return storage.to(device)
+
+            if rollout_state is None:
+                # Present only the preceding step, occasionally starting a
+                # whole cell blank as happens immediately after allocation.
+                ids = encode_cells(((cell.slot, cell) for cell in current), mask)
+                draw = torch.rand((1, capacity, 1), generator=generator, device=device)
+                corrupt = torch.rand(ids.shape, generator=generator, device=device)
+                batch.thought_ids = ids if conditioned_thought else ids.masked_fill(
+                    (draw < 0.25) | (corrupt < state_noise), mask
+                )
+            else:
+                if rollout_state.thought_ids is None:
+                    raise ValueError("ordered Thought rollout requires the prior token state")
+                batch.thought_ids = rollout_state.thought_ids
+            targets.thought_labels = encode_cells(
+                ((target_output_slots[key], cell) for key, cell in target_by_id.items()), -100
+            )
+            eos = batch.thought_ids.eq(self.adapter.eos_token_id)
+            targets.thought_labels.masked_fill_(eos.cumsum(-1) - eos.long() > 0, -100)
         if language_only:
             targets.display_only_mask = torch.ones(1, device=device, dtype=torch.bool)
             targets.display_answer_ids = None
@@ -5170,6 +5217,10 @@ class ILLaDATrajectoryTensorizer:
         return replace(
             state,
             thought_semantic=compact(state.thought_semantic, fill=0.0),
+            thought_ids=(
+                compact(state.thought_ids, fill=self.adapter.mask_token_id)
+                if state.thought_ids is not None else None
+            ),
             role_features=compact(state.role_features, fill=0.0),
             uncertainty=compact(state.uncertainty, fill=1.0),
             lifecycle_features=compact(state.lifecycle_features, fill=0.0),

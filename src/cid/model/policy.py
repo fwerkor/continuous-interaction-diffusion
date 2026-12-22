@@ -23,6 +23,7 @@ from cid.model.encoding import (
     ILLaDATextEncoder,
     canonical_fact_text,
     canonical_percept_text,
+    stable_text,
 )
 from cid.model.illada import ILLADA_8B_BASE, ILLaDACIDAdapter
 from cid.model.lfm_native import LFMNativeDisplayDecoder
@@ -154,10 +155,15 @@ class ILLaDAContextTensorizer:
             tuple(self._fact_text(item) for item in context.facts.items.values()),
             detach=True,
         )
-        percept_memory = self.text_encoder.encode_texts(
-            tuple(self._percept_text(item) for item in context.percepts),
-            detach=True,
-        )
+        percept_texts = tuple(self._percept_text(item) for item in context.percepts)
+        percept_memory = self.text_encoder.encode_texts(percept_texts, detach=True)
+        width = self.adapter.config.thought_tokens
+        thought_ids = None
+        if width:
+            thought_ids = torch.tensor(
+                [list(c.token_ids) + [self.adapter.mask_token_id] * (width - len(c.token_ids))
+                 for c in thought.cells], dtype=torch.long, device=device,
+            ).unsqueeze(0)
         percept_thought_mask, percept_display_mask = self._percept_target_masks(
             context, device=device
         )
@@ -167,6 +173,11 @@ class ILLaDAContextTensorizer:
         )
         return CIDTensorBatch(
             thought_semantic=thought_corruption.semantic,
+            thought_ids=thought_ids,
+            percept_ids=self.text_encoder.ordered_percepts(
+                tuple(f"{p.source}: {stable_text(p.observation.value)}" for p in context.percepts),
+                width,
+            ),
             role_features=role_features,
             uncertainty=uncertainty,
             local_noise=thought_corruption.noise,

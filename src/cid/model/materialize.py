@@ -417,6 +417,10 @@ class CIDMaterializer:
                 output.lifecycle_logits[batch_index].argmax(dim=-1).detach().cpu().tolist()
             )
 
+        details = (
+            output.thought_ids[batch_index].detach().cpu().tolist()
+            if output.thought_ids is not None else None
+        )
         newly_allocated_slots = set(selected_slots)
         becomes_full = (
             sum(occupied_flags) + len(selected_slots) >= previous.capacity
@@ -448,6 +452,7 @@ class CIDMaterializer:
                 )
                 cells[slot] = replace(
                     cell,
+                    token_ids=tuple(details[slot]) if details is not None else (),
                     semantic=DeviceSemantic(
                         thought_semantic[slot],
                         sketch=sketch,
@@ -497,6 +502,7 @@ class CIDMaterializer:
             cells[slot] = replace(
                 cell,
                 semantic=semantic_owner.row(slot, sketch=sketch),
+                token_ids=tuple(details[slot]) if details is not None else (),
                 roles={
                     role: role_values[slot][index]
                     for index, role in enumerate(role_order)

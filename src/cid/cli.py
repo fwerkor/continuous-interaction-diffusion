@@ -2000,6 +2000,7 @@ def _train_stage_a(args: argparse.Namespace) -> None:
         semantic_head_version=2,
         backbone_protocol=args.backbone_protocol,
         interaction_architecture=args.interaction_architecture,
+        thought_tokens=getattr(args, "thought_tokens", 0),
         display_initialization=args.display_initialization,
         identity_initial_mask_tokens=args.identity_initial_mask_tokens,
     )
@@ -3209,6 +3210,7 @@ def _train_stage_b(args: argparse.Namespace) -> None:
             semantic_head_version=2,
             backbone_protocol=args.backbone_protocol,
             interaction_architecture=args.interaction_architecture,
+            thought_tokens=getattr(args, "thought_tokens", 0),
             display_initialization=args.display_initialization,
             identity_initial_mask_tokens=args.identity_initial_mask_tokens,
         )
@@ -4864,6 +4866,7 @@ def main() -> None:
         choices=("legacy", "window", "preallocated"), default=None,
         help="Default: preallocated for lfm-native or identity-preserving, otherwise legacy",
     )
+    train.add_argument("--thought-tokens", type=int, default=0)
     train.add_argument("--identity-initial-mask-tokens", type=int, default=8)
     train.add_argument(
         "--interaction-architecture",
@@ -5042,6 +5045,7 @@ def main() -> None:
         choices=("legacy", "window", "preallocated"), default=None,
         help="Default: preallocated for lfm-native or identity-preserving, otherwise legacy",
     )
+    train_full.add_argument("--thought-tokens", type=int, default=0)
     train_full.add_argument("--identity-initial-mask-tokens", type=int, default=8)
     train_full.add_argument(
         "--interaction-architecture",

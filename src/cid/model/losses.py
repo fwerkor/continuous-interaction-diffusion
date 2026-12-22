@@ -83,6 +83,7 @@ class CIDTargets:
     display_answer_ids: Tensor | None = None
     display_only_mask: Tensor | None = None
     display_answer_position_mask: Tensor | None = None
+    thought_labels: Tensor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +180,20 @@ def cid_loss(
         thought_mask,
         batch_mask=batch_mask,
     )
+    if output.thought_token_logits is not None:
+        if targets.thought_labels is None or output.thought_token_slots is None:
+            raise ValueError("missing ordered Thought supervision")
+        rows, slots = output.thought_token_slots.unbind(1)
+        labels = targets.thought_labels[rows, slots]
+        logits = output.thought_token_logits
+        losses = F.cross_entropy(
+            logits.flatten(0, 1), labels.flatten(), reduction="none",
+        ).view_as(labels)
+        # Preserve per-example averaging, including examples with no live cells.
+        totals = thought.new_zeros(batch_mask.shape).index_add(0, rows, losses.sum(1).to(thought))
+        counts = torch.zeros_like(totals).index_add(0, rows, (labels != -100).sum(1).to(totals))
+        token_ce = (totals / counts.clamp_min(1) * batch_mask).sum() / batch_mask.sum().clamp_min(1)
+        thought = thought + 0.1 * token_ce
     convergence = _masked_binary_cross_entropy(
         output.convergence_logits,
         targets.convergence_targets,

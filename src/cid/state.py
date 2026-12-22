@@ -79,6 +79,7 @@ class CognitiveCell:
     uncertainty: float = 1.0
     noise: float = 1.0
     lifecycle: CellLifecycle = CellLifecycle.EMPTY
+    token_ids: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.semantic:
@@ -92,7 +93,7 @@ class CognitiveCell:
         if self.lifecycle is CellLifecycle.EMPTY:
             if self.cell_id is not None:
                 raise ValueError("empty cells cannot have a stable cell_id")
-            if self.roles or self.anchors or self.links:
+            if self.roles or self.anchors or self.links or self.token_ids:
                 raise ValueError("empty cells cannot carry cognitive metadata")
         elif not self.cell_id:
             raise ValueError("occupied cells require a stable cell_id")

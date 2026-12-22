@@ -1262,6 +1262,7 @@ class CIDRuntime:
             round(float(cell.noise), 3),
             roles,
             cls._semantic_sketch(cell.semantic),
+            cell.token_ids,
         )
 
     @staticmethod

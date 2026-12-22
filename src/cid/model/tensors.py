@@ -228,6 +228,8 @@ class CIDTensorBatch:
     percept_padding_mask: Tensor | None = None
     source_padding_mask: Tensor | None = None
     sample_mask: Tensor | None = None
+    thought_ids: Tensor | None = None
+    percept_ids: Tensor | None = None
 
 
 @dataclass(slots=True)
@@ -256,6 +258,9 @@ class CIDTensorOutput:
     revision_logits: Tensor
     refresh_logits: Tensor
     auxiliary_loss: Tensor | None = None
+    thought_ids: Tensor | None = None
+    thought_token_logits: Tensor | None = None
+    thought_token_slots: Tensor | None = None
 
 
 def live_slot_occupancy(

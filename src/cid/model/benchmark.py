@@ -344,6 +344,9 @@ def teacher_seed_thought(
         )
         cells[target.slot] = CognitiveCell(
             semantic=semantic,
+            token_ids=text_encoder.thought_tokens(
+                target.semantic_text, adapter.config.thought_tokens, adapter.eos_token_id
+            ),
             cell_id=target.cell_id,
             roles=dict(target.roles),
             uncertainty=target.uncertainty,
