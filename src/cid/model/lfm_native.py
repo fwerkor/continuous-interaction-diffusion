@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import math
+import re
 from typing import Any
 
 import torch
 from torch import Tensor
+
+from .native_repetition import compact_loops, repeat_cost, safe_alternative
 
 
 class LFMNativeDisplayDecoder:
@@ -19,7 +23,13 @@ class LFMNativeDisplayDecoder:
     Native answer markup stays internal; the external CID Display uses EOS.
     """
 
-    def __init__(self, tokenizer: Any, *, mask_id: int, eos_id: int) -> None:
+    def __init__(
+        self, tokenizer: Any, *, mask_id: int, eos_id: int, loop_repair_enabled: bool = True
+    ) -> None:
+        self.tokenizer = tokenizer
+        self.loop_repair_enabled = loop_repair_enabled and callable(
+            getattr(tokenizer, "decode", None)
+        )
         self.mask_id = int(mask_id)
         self.eos_id = int(eos_id)
         self.vocab_size = len(tokenizer)
@@ -50,6 +60,32 @@ class LFMNativeDisplayDecoder:
                 row[pos] = self.eos_id
                 break
 
+    def _repair_completed(self, row: Tensor) -> None:
+        ids = row.tolist()
+        ids = ids[:ids.index(self.eos_id)]
+        if self.mask_id in ids or len(ids) < 4:
+            return
+        text = self.tokenizer.decode(ids)
+        # A saturated answer can end with a dangling closing tag. Its
+        # first token varies with leading whitespace. Only discard this
+        # fragment if we also found a loop in the preceding prose.
+        content = text
+        if len(ids) == row.numel() - 1:
+            content = re.sub(r"(?:[ \t]*\[/\w+\])?[ \t]*\[/\w*$", "", text)
+        repaired = compact_loops(content)
+        if repaired == content:
+            return
+        updated = self.tokenizer.encode(repaired, add_special_tokens=False)
+        if (
+            not updated or len(updated) >= len(ids)
+            or any(t in self.special_ids or t == self.eos_id for t in updated)
+            or self.tokenizer.decode(updated) != repaired
+        ):
+            return
+        row[:len(updated)] = row.new_tensor(updated)
+        row[len(updated):-1] = self.mask_id
+        row[len(updated)] = self.eos_id
+
     def refine(
         self,
         display: Tensor,
@@ -68,6 +104,7 @@ class LFMNativeDisplayDecoder:
             raise ValueError("native logits and Display shapes differ")
         if not bool(display[:, -1].eq(self.eos_id).all()):
             raise ValueError("native decoder requires a terminal CID EOS sentinel")
+        repair = self.loop_repair_enabled and repetition_score_multiplier < 1.0
         result = display.clone()
         for b in range(display.shape[0]):
             row = result[b]
@@ -78,6 +115,8 @@ class LFMNativeDisplayDecoder:
             positions = torch.nonzero(row[:active_stop].eq(self.mask_id), as_tuple=False).flatten()
             if not positions.numel():
                 self._stop_at_native_marker(row)
+                if repair:
+                    self._repair_completed(row)
                 continue
             # Match LiquidAI's reference: mask out beyond-tokenizer vocabulary,
             # allow EOS, suppress every other registered special token.
@@ -107,6 +146,7 @@ class LFMNativeDisplayDecoder:
             # Leave later EOS predictions masked until a new forward sees that prefix.
             confidences[1:].masked_fill_(guesses[1:].eq(self.eos_id), -1.0)
             budget = min(int(max_reveals_per_step), int(confidences.numel()))
+            visible_ids = row[:active_stop].tolist() if repair else []
             for slot in torch.argsort(confidences, descending=True)[:budget].tolist():
                 if confidences[slot] < 0:
                     break
@@ -119,10 +159,26 @@ class LFMNativeDisplayDecoder:
                 if boundary.numel() and position > int(boundary[0]):
                     continue
                 guess = int(guesses[slot])
+                if repair and guess != self.eos_id:
+                    # Check both neighbors, including earlier reveals from
+                    # this forward. Don't force a third choice between repeats.
+                    cost = repeat_cost(visible_ids, position, guess, self.tokenizer)
+                    if cost:
+                        candidates[slot, guess] += cost * math.log(repetition_score_multiplier)
+                        if self.mask_id in visible_ids[:position]:
+                            candidates[slot, self.eos_id] = -torch.inf
+                        alternate = int(candidates[slot].argmax())
+                        if alternate == self.eos_id or safe_alternative(
+                            visible_ids, position, alternate, self.tokenizer
+                        ):
+                            guess = alternate
+                    visible_ids[position] = guess
                 if guess == self.eos_id:
                     row[position:-1] = self.mask_id
                     row[position] = self.eos_id
                     break
                 row[position] = guess
                 self._stop_at_native_marker(row)
+            if repair:
+                self._repair_completed(row)
         return result

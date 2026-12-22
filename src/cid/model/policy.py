@@ -280,6 +280,7 @@ class ILLaDANeuralPolicy:
                 tensorizer.tokenizer,
                 mask_id=adapter.mask_token_id,
                 eos_id=adapter.eos_token_id,
+                loop_repair_enabled=self.config.display_loop_repair,
             ) if adapter.config.backbone_protocol == "lfm-native" else None
         )
         self.forward_model = forward_model or adapter
