@@ -120,3 +120,36 @@ def test_numeric_correct_and_wrong_final():
     assert good["task_accuracy"] is True
     assert wrong["task_accuracy"] is False
     assert wrong["answer_discovery"] is True
+
+
+def test_choice_label_and_option_text_without_space_is_accepted():
+    result = score_record(
+        "arc-challenge-test",
+        row("AM/FM radio", "D.AM/FM radio\n", metadata={
+            "choices": ["shortwave radio", "satellite radio", "cellular radio", "AM/FM radio"],
+            "answer_index": 3,
+        }),
+    )
+    assert result["task_accuracy"] is True
+
+
+def test_choice_label_with_different_option_is_rejected():
+    result = score_record(
+        "arc-challenge-test",
+        row("AM/FM radio", "D.shortwave radio", metadata={
+            "choices": ["shortwave radio", "satellite radio", "cellular radio", "AM/FM radio"],
+            "answer_index": 3,
+        }),
+    )
+    assert result["task_accuracy"] is False
+
+
+def test_explicit_final_answer_overrides_earlier_label_option_pair():
+    result = score_record(
+        "arc-challenge-test",
+        row("AM/FM radio", "D.AM/FM radio\nAnswer: A", metadata={
+            "choices": ["shortwave radio", "satellite radio", "cellular radio", "AM/FM radio"],
+            "answer_index": 3,
+        }),
+    )
+    assert result["task_accuracy"] is False

@@ -118,11 +118,6 @@ def _choice_index(output: str, record: dict) -> int | None:
         if len(found) == 1:
             return found[0]
 
-    for i, (choice, label) in enumerate(zip(choices, labels, strict=False)):
-        if (_normalize_qa(output) == _normalize_qa(str(choice))
-                or output.casefold() == str(label).casefold()):
-            return i
-
     # An explicitly marked final answer may include an entire option's text,
     # but a Known: mention by itself does not constitute a selected answer.
     answers = ANSWER_RE.findall(output)
@@ -134,6 +129,24 @@ def _choice_index(output: str, record: dict) -> int | None:
         ]
         if len(hits) == 1:
             return hits[0]
+
+    for i, (choice, label) in enumerate(zip(choices, labels, strict=False)):
+        normalized_output = _normalize_qa(output)
+        normalized_choice = _normalize_qa(str(choice))
+        if (normalized_output == normalized_choice
+                or output.casefold() == str(label).casefold()):
+            return i
+        # A selected option may be written as ``D.AM/FM radio``. Match the
+        # complete label-and-choice pair, not a label or text fragment alone.
+        # The explicit final-answer rule below still takes precedence over
+        # an earlier correct mention.
+        if (re.fullmatch(
+                rf"\s*{re.escape(str(label))}\s*[.)]:?\s*{re.escape(str(choice))}\s*",
+                output,
+                flags=re.IGNORECASE,
+        )):
+            return i
+
     return None
 
 
