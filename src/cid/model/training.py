@@ -6213,6 +6213,11 @@ class ILLaDATrajectoryTensorizer:
                     self.display_canvas_slack_max,
                     (),
                     generator=generator,
+                    device=(
+                        generator.device
+                        if generator is not None
+                        else torch.device("cpu")
+                    ),
                 ).item()
             )
             canvas = min(maximum, canvas * slack)

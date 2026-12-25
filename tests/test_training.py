@@ -5870,3 +5870,22 @@ def test_display_canvas_slack_rejects_invalid_range() -> None:
     adapter = make_adapter()
     with pytest.raises(ValueError, match="display_canvas_slack_max"):
         ILLaDATrajectoryTensorizer(adapter, TinyTokenizer(), display_canvas_slack_max=0)
+
+
+def test_display_canvas_slack_accepts_cuda_generator_on_cpu_tensors() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    adapter = ILLaDACIDAdapter(
+        TinyBackbone(),
+        ILLaDACIDConfig(
+            max_thought_slots=4,
+            max_display_tokens=32,
+            display_canvas_tokens=4,
+        ),
+        freeze_backbone=True,
+    )
+    tensorizer = ILLaDATrajectoryTensorizer(
+        adapter, TinyTokenizer(), display_canvas_slack_max=8
+    )
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    assert 4 <= tensorizer._display_canvas_size(4, rollout_state=None, generator=generator) <= 32
