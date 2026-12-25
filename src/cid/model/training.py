@@ -3776,6 +3776,7 @@ class ILLaDATrajectoryTensorizer:
         minimum_thought_slots: int = 8,
         display_canvas_tokens: int | None = None,
         display_canvas_slack_max: int = 1,
+        display_canvas_slack_limit: int = 256,
     ) -> None:
         self.adapter = adapter
         self.tokenizer = tokenizer
@@ -3801,6 +3802,9 @@ class ILLaDATrajectoryTensorizer:
         if display_canvas_slack_max < 1:
             raise ValueError("display_canvas_slack_max must be positive")
         self.display_canvas_slack_max = int(display_canvas_slack_max)
+        if display_canvas_slack_limit < self.display_canvas_tokens:
+            raise ValueError("display_canvas_slack_limit must cover the base canvas")
+        self.display_canvas_slack_limit = int(display_canvas_slack_limit)
         eos_token_id = getattr(tokenizer, "eos_token_id", None)
         self.eos_token_id = adapter.eos_token_id if eos_token_id is None else int(eos_token_id)
         self.scheduler = scheduler or CIDDiffusionScheduler(
@@ -6206,21 +6210,28 @@ class ILLaDATrajectoryTensorizer:
             # Training must also visit answers that do not saturate their canvas.
             # Otherwise termination and convergence are learned as a function of
             # saturation, while inference may reserve more cells than it needs.
-            # Sample the surplus relative to the answer, not as an absolute cap:
-            # long-form language rows retain their full representable capacity.
-            slack = 1 + int(
-                torch.randint(
-                    self.display_canvas_slack_max,
-                    (),
-                    generator=generator,
-                    device=(
-                        generator.device
-                        if generator is not None
-                        else torch.device("cpu")
-                    ),
-                ).item()
+            # Cover short answers on a range of surplus canvases, but do not
+            # multiply a long-form language answer into an oversized canvas.
+            # The absolute limit keeps the attention cost bounded; the minimum
+            # capacity above still guarantees that no target is truncated.
+            slack_limit = min(maximum, max(canvas, self.display_canvas_slack_limit))
+            candidates = tuple(
+                range(canvas, slack_limit + 1, granularity)
             )
-            canvas = min(maximum, canvas * slack)
+            if len(candidates) > 1:
+                index = int(
+                    torch.randint(
+                        len(candidates),
+                        (),
+                        generator=generator,
+                        device=(
+                            generator.device
+                            if generator is not None
+                            else torch.device("cpu")
+                        ),
+                    ).item()
+                )
+                canvas = candidates[index]
         return canvas
 
     def _display_text(self, example: TrajectoryExample, step: int) -> str:

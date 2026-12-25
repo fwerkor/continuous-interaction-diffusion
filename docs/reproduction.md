@@ -9,9 +9,10 @@ paths are wrong. `scripts/train-native-joint.sh` always prepends its own `src/` 
 
 Set `MODEL`, `TRAIN_DATA`, `VAL_DATA`, `LANGUAGE_DATA`, `OUT`, `GPUS`, and `PYTHON`, then run
 `scripts/train-native-joint.sh`. The default configuration preserves the original tight-canvas
-run. For new runs, `DISPLAY_CANVAS_SLACK_MAX=8` samples a reproducible surplus canvas up to
-eight times the minimum capacity. It never truncates a target and never shrinks an autonomous
-rollout canvas. This covers short answers on larger preallocated canvases without switching
+run. For new runs, `DISPLAY_CANVAS_SLACK_MAX=8` enables surplus-canvas sampling. The sampled capacity is
+bounded by `--display-canvas-slack-limit` (256 by default), so long-form answers are not
+multiplied into oversized canvases. It never truncates a target and never shrinks an
+autonomous rollout canvas. This covers short answers on larger preallocated canvases without switching
 to the ordered-window initialization.
 
 Resume with the same world size and `scripts/train-native-joint.sh --resume CHECKPOINT`.

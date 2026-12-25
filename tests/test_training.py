@@ -5889,3 +5889,24 @@ def test_display_canvas_slack_accepts_cuda_generator_on_cpu_tensors() -> None:
     )
     generator = torch.Generator(device="cuda").manual_seed(0)
     assert 4 <= tensorizer._display_canvas_size(4, rollout_state=None, generator=generator) <= 32
+
+
+def test_display_canvas_slack_limit_bounds_long_answer_cost() -> None:
+    adapter = ILLaDACIDAdapter(
+        TinyBackbone(),
+        ILLaDACIDConfig(
+            max_thought_slots=4,
+            max_display_tokens=512,
+            display_canvas_tokens=4,
+        ),
+        freeze_backbone=True,
+    )
+    tensorizer = ILLaDATrajectoryTensorizer(
+        adapter,
+        TinyTokenizer(),
+        display_canvas_slack_max=16,
+        display_canvas_slack_limit=32,
+    )
+    generator = torch.Generator().manual_seed(0)
+    for _ in range(32):
+        assert tensorizer._display_canvas_size(128, rollout_state=None, generator=generator) == 128
