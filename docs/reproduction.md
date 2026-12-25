@@ -1,0 +1,52 @@
+# Reproducing the joint LFM training and release workflow
+
+The implementation in `src/` is the single source of truth for training, inference, and
+release conversion. Do not install an old source checkout into the training virtualenv:
+an editable install takes precedence over a caller's `PYTHONPATH` only when the launcher's
+paths are wrong. `scripts/train-native-joint.sh` always prepends its own `src/` directory.
+
+## Joint Stage B training
+
+Set `MODEL`, `TRAIN_DATA`, `VAL_DATA`, `LANGUAGE_DATA`, `OUT`, `GPUS`, and `PYTHON`, then run
+`scripts/train-native-joint.sh`. The default configuration preserves the original tight-canvas
+run. For new runs, `DISPLAY_CANVAS_SLACK_MAX=8` samples a reproducible surplus canvas up to
+eight times the minimum capacity. It never truncates a target and never shrinks an autonomous
+rollout canvas. This covers short answers on larger preallocated canvases without switching
+to the ordered-window initialization.
+
+Resume with the same world size and `scripts/train-native-joint.sh --resume CHECKPOINT`.
+The trainer checkpoint carries the data order and both random-number streams, including the
+canvas sampling stream.
+
+## Portable Hugging Face release
+
+Freeze the selected FSDP checkpoint before the trainer rotates it. A hard-link copy on the
+same filesystem is sufficient:
+
+```bash
+cp -al RUN/out/stage-b-step-XXXXXXXX SNAPSHOT
+python scripts/export_stage_b_hf_release.py SNAPSHOT BASE_MODEL OUTPUT RELEASE_NAME
+```
+
+The exporter uses the same `CIDConfig`/`CIDModel` implementation as inference, checks every
+weight key and shape, preserves tied `lm_head` storage, copies the tokenizer/license files,
+and records the dataset and weight hashes in `cid_config.json`. It refuses to overwrite an
+existing release directory. The Hugging Face token is not read or stored by this script;
+authentication belongs to the uploading environment.
+
+Load a portable release with `AutoModel.from_pretrained(..., trust_remote_code=True)`.
+Calling raw `load_state_dict` on the saved file is not equivalent: the tied `lm_head` is
+stored once, while the transformers loader reconstructs the tied parameter.
+
+## Fixed-checkpoint evaluation
+
+Evaluation must name an immutable checkpoint and an explicit inference commit. Changing the
+checkpoint between tool and language evaluations invalidates their comparison. Record raw
+JSONL results alongside the evaluation configuration. The tool and dialog probes used for
+the 2026-12-25 canvas/convergence diagnosis are being incorporated as regression fixtures;
+their outputs are diagnostic results, not public benchmark claims.
+
+For public scores use `scripts/prepare_public_benchmarks.py`,
+`scripts/run_public_benchmark_sweep.py`, and `scripts/score_public_benchmark_results.py`.
+Do not report a task metric unless language quality and runtime convergence are measured on
+the same checkpoint.

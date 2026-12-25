@@ -60,7 +60,10 @@ src/cid/runtime/archive.py  Lightweight tombstones for reclaimed cognitive cells
 src/cid/contracts.py        Model/runtime information-need and percept contracts
 src/cid/runtime/            Async scheduler, bindings, source registry, traces
 src/cid/model/torch_core.py Small trainable PyTorch reference core
-src/cid/model/illada.py     Real iLLaDA masked-diffusion backbone adapter
+src/cid/model/illada.py     Real iLLaDA/LFM masked-diffusion backbone adapter
+src/cid/model/native_joint.py Joint ordered Thought and native Display geometry
+src/cid/model/lfm_native.py   Nonmonotonic native Display reveal and revision
+src/cid/release.py          Strict FSDP-to-Hugging Face release export
 src/cid/model/components.py Shared CID fusion and prediction heads
 src/cid/model/materialize.py Neural-output to runtime-contract materializer
 src/cid/model/diffusion.py  T/Y corruption and display reveal schedule
@@ -74,6 +77,7 @@ docs/architecture.md        Concrete v0 architecture decisions
 docs/training.md            Staged training plan
 docs/stage-c.md             Optional frozen Display-only language adaptation
 docs/evaluation.md          Runtime/task evaluation metric contract
+docs/reproduction.md        Reproducible joint training, evaluation, and release workflow
 docs/public-datasets.md     Pinned public-task sources, licenses, and quotas
 examples/                   Small executable runtime examples
 tests/                      Runtime invariants and concurrency tests

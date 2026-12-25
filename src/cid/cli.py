@@ -3440,6 +3440,7 @@ def _train_stage_b(args: argparse.Namespace) -> None:
             adapter,
             tokenizer,
             text_encoder=text_encoder,
+            display_canvas_slack_max=args.display_canvas_slack_max,
         )
         trainer = CIDTrainer(
             adapter,
@@ -5055,6 +5056,15 @@ def main() -> None:
     )
     train_full.add_argument("--max-display-tokens", type=int, default=1536)
     train_full.add_argument("--display-canvas-tokens", type=int, default=64)
+    train_full.add_argument(
+        "--display-canvas-slack-max",
+        type=int,
+        default=1,
+        help=(
+            "maximum random canvas-to-minimum-capacity ratio during teacher-forced "
+            "training; 1 preserves the legacy tight-canvas distribution"
+        ),
+    )
     train_full.add_argument(
         "--backbone-protocol", choices=("cid", "cid-answer", "lfm-native"), default="cid"
     )

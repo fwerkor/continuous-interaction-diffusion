@@ -5786,3 +5786,87 @@ def test_replay_cache_retains_microbatch_and_is_bounded() -> None:
     tensorizer._teacher_runtime_replay(examples[8])
     assert len(tensorizer._teacher_runtime_replay_cache) == 8
     assert tensorizer._teacher_runtime_replay(examples[0])[0] is not initial[0]
+
+
+def test_display_canvas_slack_preserves_targets_and_is_reproducible() -> None:
+    adapter = ILLaDACIDAdapter(
+        TinyBackbone(),
+        ILLaDACIDConfig(
+            max_thought_slots=4,
+            max_display_tokens=32,
+            display_canvas_tokens=4,
+        ),
+        freeze_backbone=True,
+    )
+    tensorizer = ILLaDATrajectoryTensorizer(
+        adapter, TinyTokenizer(), display_canvas_slack_max=16
+    )
+    example = replace(make_trajectory(), target_display="ab", prompt="?")
+
+    observed = []
+    for seed in range(32):
+        generator = torch.Generator().manual_seed(seed)
+        sample = tensorizer.tensorize(
+            example, source_step=0, timestep=1.0, generator=generator
+        )
+        canvas = sample.batch.display_ids.shape[1]
+        observed.append(canvas)
+        assert 4 <= canvas <= 32
+        assert sample.targets.display_ids[0, 2] == tensorizer.eos_token_id
+        assert (sample.targets.display_ids[0, 3:] == -100).all()
+        replay = torch.Generator().manual_seed(seed)
+        repeated = tensorizer.tensorize(
+            example, source_step=0, timestep=1.0, generator=replay
+        )
+        assert repeated.batch.display_ids.shape[1] == canvas
+        assert torch.equal(repeated.targets.display_ids, sample.targets.display_ids)
+    assert len(set(observed)) > 1
+
+
+def test_display_canvas_slack_one_keeps_legacy_tight_distribution() -> None:
+    adapter = ILLaDACIDAdapter(
+        TinyBackbone(),
+        ILLaDACIDConfig(
+            max_thought_slots=4,
+            max_display_tokens=32,
+            display_canvas_tokens=4,
+        ),
+        freeze_backbone=True,
+    )
+    tensorizer = ILLaDATrajectoryTensorizer(
+        adapter, TinyTokenizer(), display_canvas_slack_max=1
+    )
+    generator = torch.Generator().manual_seed(17)
+    assert tensorizer._display_canvas_size(4, rollout_state=None, generator=generator) == 4
+    assert tensorizer._display_canvas_size(11, rollout_state=None, generator=generator) == 12
+
+
+def test_display_canvas_slack_never_shrinks_rollout_state() -> None:
+    adapter = ILLaDACIDAdapter(
+        TinyBackbone(),
+        ILLaDACIDConfig(
+            max_thought_slots=4,
+            max_display_tokens=32,
+            display_canvas_tokens=4,
+        ),
+        freeze_backbone=True,
+    )
+    tensorizer = ILLaDATrajectoryTensorizer(
+        adapter, TinyTokenizer(), display_canvas_slack_max=16
+    )
+    rollout = CIDRolloutState(
+        thought_semantic=torch.zeros(1, 4, 1),
+        role_features=torch.zeros(1, 4, 6),
+        uncertainty=torch.zeros(1, 4, 1),
+        lifecycle_features=torch.zeros(1, 4, 4),
+        slot_occupancy=torch.zeros(1, 4, 1),
+        local_noise=torch.zeros(1, 4, 1),
+        display_ids=torch.full((1, 24), 5, dtype=torch.long),
+    )
+    assert tensorizer._display_canvas_size(4, rollout_state=rollout) == 24
+
+
+def test_display_canvas_slack_rejects_invalid_range() -> None:
+    adapter = make_adapter()
+    with pytest.raises(ValueError, match="display_canvas_slack_max"):
+        ILLaDATrajectoryTensorizer(adapter, TinyTokenizer(), display_canvas_slack_max=0)
