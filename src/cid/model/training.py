@@ -7777,6 +7777,29 @@ def load_stage_b_checkpoint(
     return metadata
 
 
+
+def initialize_stage_b_from_fsdp_checkpoint(
+    adapter: ILLaDACIDAdapter,
+    path: str | Path,
+) -> dict[str, Any]:
+    """Load only model weights from a sharded Stage B checkpoint.
+
+    This is initialization for a new run, not optimizer/curriculum resumption.
+    Every training rank reads the same complete state before FSDP sharding.
+    """
+    source = Path(path)
+    metadata = json.loads((source / "metadata.json").read_text(encoding="utf-8"))
+    if metadata.get("kind") != "cid-stage-b-fsdp":
+        raise ValueError("initialization requires a Stage B FSDP checkpoint")
+    if metadata.get("neural_contract_version") != CID_NEURAL_CONTRACT_VERSION:
+        raise ValueError("Stage B checkpoint neural contract is incompatible")
+    if not _adapter_config_matches(metadata["adapter_config"], adapter.config):
+        raise ValueError("Stage B checkpoint adapter configuration does not match")
+    state = {"model": adapter.state_dict()}
+    _stage_b_dcp_load(state, source / "distributed")
+    adapter.load_state_dict(state["model"], strict=True)
+    return metadata
+
 def load_stage_b_model_checkpoint(
     model: torch.nn.Module,
     adapter: ILLaDACIDAdapter,

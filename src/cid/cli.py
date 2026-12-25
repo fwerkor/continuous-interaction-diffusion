@@ -1981,8 +1981,6 @@ def _train_stage_a(args: argparse.Namespace) -> None:
     from cid.model.encoding import ILLaDATextEncoder
     from cid.model.loading import load_cid_tokenizer
 
-    if args.resume and args.init_cid_checkpoint:
-        raise ValueError("--resume and --init-cid-checkpoint are mutually exclusive")
     if args.thought_capacity != 128:
         raise ValueError("CID v1 Stage A requires --thought-capacity 128")
     if args.dtype == "fp16":
@@ -3091,6 +3089,7 @@ def _train_stage_b(args: argparse.Namespace) -> None:
         ILLaDACIDConfig,
         ILLaDATrajectoryTensorizer,
         balance_rollout_windows_by_semantic_task,
+        initialize_stage_b_from_fsdp_checkpoint,
         load_cid_adapter_checkpoint,
         load_cid_adapter_from_pretrained,
         load_stage_b_checkpoint,
@@ -3108,8 +3107,12 @@ def _train_stage_b(args: argparse.Namespace) -> None:
 
     if args.thought_capacity != 128:
         raise ValueError("CID v1 Stage B requires --thought-capacity 128")
-    if args.resume and args.init_cid_checkpoint:
-        raise ValueError("--resume and --init-cid-checkpoint are mutually exclusive")
+    initializers = sum(
+        bool(value)
+        for value in (args.resume, args.init_cid_checkpoint, args.init_stage_b_checkpoint)
+    )
+    if initializers > 1:
+        raise ValueError("Stage B resume and initialization options are mutually exclusive")
     if args.epochs <= 0:
         raise ValueError("--epochs must be positive")
     if args.micro_batch_size is not None and args.micro_batch_size <= 0:
@@ -3362,6 +3365,8 @@ def _train_stage_b(args: argparse.Namespace) -> None:
                 torch_dtype=torch.float32,
                 low_cpu_mem_usage=True,
             )
+            if args.init_stage_b_checkpoint:
+                initialize_stage_b_from_fsdp_checkpoint(model, args.init_stage_b_checkpoint)
             if args.init_cid_checkpoint:
                 load_cid_adapter_checkpoint(
                     model,
@@ -4926,6 +4931,10 @@ def main() -> None:
     )
     train_full.add_argument("--resume")
     train_full.add_argument("--init-cid-checkpoint")
+    train_full.add_argument(
+        "--init-stage-b-checkpoint",
+        help="initialize weights only from a sharded Stage B checkpoint; start a new optimizer",
+    )
     train_full.add_argument("--dtype", choices=("bf16",), default="bf16")
     train_full.add_argument(
         "--epochs",
