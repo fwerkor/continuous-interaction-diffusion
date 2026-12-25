@@ -53,6 +53,13 @@ was 22/24 at canvas 16 and 16/24 at canvas 64, while language 3-gram repeats ros
 51. This motivates surplus-canvas training; it is not evidence that an already trained model
 is repaired by choosing a small inference canvas.
 
+A subsequent teacher/autonomous terminal-state comparison showed an additional, independent
+failure mode: identical correct answers can receive convergence probabilities near 1 on the
+teacher state and near 0 on the model's own state. On the failed examples, autonomous Thought
+semantics had cosine similarity 0.39 to the teacher and 4.3 times its norm, with malformed
+self-written Thought tokens. The rollout-ramp epochs therefore remain essential; canvas
+coverage alone is not a substitute for training on autonomous states.
+
 For public scores use `scripts/prepare_public_benchmarks.py`,
 `scripts/run_public_benchmark_sweep.py`, and `scripts/score_public_benchmark_results.py`.
 Do not report a task metric unless language quality and runtime convergence are measured on
