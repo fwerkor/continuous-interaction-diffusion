@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -153,3 +154,21 @@ def test_explicit_final_answer_overrides_earlier_label_option_pair():
         }),
     )
     assert result["task_accuracy"] is False
+
+
+def test_score_dataset_accepts_one_complete_shard(tmp_path: Path):
+    dataset = tmp_path / "arc-challenge-test"
+    shard = dataset / "shard-00"
+    shard.mkdir(parents=True)
+    record = row("green", "green", metadata={
+        "choices": ["red", "blue", "green", "yellow"], "answer_index": 2
+    })
+    (shard / "results.jsonl").write_text(json.dumps(record) + "\n")
+    (shard / "summary.json").write_text(json.dumps({
+        "dataset": {"examples": 1, "shard_count": 1, "shard_index": 0}
+    }))
+    (dataset / "summary.json").write_text(json.dumps({"examples": 1}))
+    from score_cid_dual_metrics import score_dataset
+    result = score_dataset(dataset)
+    assert result["examples"] == 1
+    assert result["task_accuracy"] == 1

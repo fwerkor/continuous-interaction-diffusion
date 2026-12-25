@@ -240,8 +240,16 @@ def score_record(dataset: str, record: dict) -> dict:
 def score_dataset(dataset_dir: Path) -> dict:
     dataset = dataset_dir.name
     shards = sorted(dataset_dir.glob("shard-*/results.jsonl"))
-    if len(shards) != 16 or len(list(dataset_dir.glob("shard-*/summary.json"))) != 16:
-        raise ValueError(f"Incomplete benchmark: {dataset_dir}: {len(shards)}/16")
+    summaries = sorted(dataset_dir.glob("shard-*/summary.json"))
+    if not shards or len(shards) != len(summaries):
+        raise ValueError(f"Incomplete benchmark: {dataset_dir}")
+    parsed = [json.loads(path.read_text()) for path in summaries]
+    shard_count = {int(item["dataset"]["shard_count"]) for item in parsed}
+    if shard_count != {len(shards)}:
+        raise ValueError(f"Benchmark shard count mismatch: {dataset_dir}")
+    expected_shards = [int(item["dataset"]["shard_index"]) for item in parsed]
+    if expected_shards != list(range(len(shards))):
+        raise ValueError(f"Non-contiguous benchmark shards: {dataset_dir}")
     counts: Counter[str] = Counter()
     audit_path = dataset_dir / "cid-dual-metrics-audit.jsonl"
     # Only ambiguous samples go to small audit JSONL, not a copy of every trajectory.
