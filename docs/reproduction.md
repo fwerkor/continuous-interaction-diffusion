@@ -46,6 +46,13 @@ JSONL results alongside the evaluation configuration. The tool and dialog probes
 the 2026-12-25 canvas/convergence diagnosis are being incorporated as regression fixtures;
 their outputs are diagnostic results, not public benchmark claims.
 
+The 2026-12-25 step-78510 diagnosis found that a correct answer and EOS could remain stable
+for many runtime steps while the convergence head stayed below threshold. Tight teacher
+canvases were the measured confounder: across 48 fixed-checkpoint probes, tool convergence
+was 22/24 at canvas 16 and 16/24 at canvas 64, while language 3-gram repeats rose from 0 to
+51. This motivates surplus-canvas training; it is not evidence that an already trained model
+is repaired by choosing a small inference canvas.
+
 For public scores use `scripts/prepare_public_benchmarks.py`,
 `scripts/run_public_benchmark_sweep.py`, and `scripts/score_public_benchmark_results.py`.
 Do not report a task metric unless language quality and runtime convergence are measured on
