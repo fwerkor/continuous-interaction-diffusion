@@ -1190,7 +1190,7 @@ class CIDRuntime:
                     await self._external_progress.wait()
                 else:
                     await asyncio.wait_for(self._external_progress.wait(), timeout=timeout)
-            except TimeoutError:
+            except (TimeoutError, asyncio.TimeoutError):
                 return False
             return True
 

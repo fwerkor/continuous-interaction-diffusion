@@ -1154,3 +1154,18 @@ async def test_external_read_launch_precedes_runtime_bookkeeping() -> None:
         if event.kind == "runtime_state"
     )
     assert refresh_index < runtime_state_index
+
+
+async def test_wall_clock_timeout_waiting_for_external_progress_returns_result() -> None:
+    registry = SourceRegistry()
+    registry.register(CountingSource(delay_s=0.2))
+    runtime = CIDRuntime(registry, RuntimeConfig(max_steps=1, max_wall_time_s=0.01))
+
+    result = await runtime.run(
+        QuiescentEvidencePolicy(),
+        thought=seeded_thought(1),
+        display=DisplayCanvas.masked(1, -1),
+    )
+
+    assert not result.converged
+    assert result.trace.count("wall_clock_budget_exhausted") == 1
