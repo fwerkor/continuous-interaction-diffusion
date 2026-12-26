@@ -482,3 +482,51 @@ def test_native_language_sft_trains_display_without_thought_targets() -> None:
     assert adapter.output_heads.allocation_head.weight.grad is None
     assert adapter.output_heads.allocation_head.bias.grad is None
     assert loss.thought.item() == 0.0
+
+
+def test_joint_language_sft_uses_request_only_thought_context() -> None:
+    from test_stage_ab_language_mix import ToyTokenizer
+
+    from cid.data import TrajectoryExample
+    from cid.model.encoding import ILLaDATextEncoder
+    from cid.model.training import ILLaDATrajectoryTensorizer
+
+    class NativeToyTokenizer(ToyTokenizer):
+        all_special_ids = (0, 7, 16)
+        eos_token_id = 7
+        chat_template = "unit-test"
+
+        def __len__(self) -> int:
+            return 64
+
+        def apply_chat_template(self, messages, *, tokenize=False, add_generation_prompt=True):
+            return "User: " + messages[0]["content"] + "\nAssistant: "
+
+    adapter = LFMCIDAdapter(
+        TinyLFMBackbone(),
+        ILLaDACIDConfig(
+            max_thought_slots=8,
+            max_display_tokens=32,
+            display_canvas_tokens=16,
+            interaction_architecture="joint",
+            backbone_protocol="lfm-native",
+            thought_tokens=4,
+            semantic_head_version=2,
+        ),
+        freeze_backbone=True,
+    )
+    tokenizer = NativeToyTokenizer()
+    tensorizer = ILLaDATrajectoryTensorizer(
+        adapter, tokenizer, text_encoder=ILLaDATextEncoder(adapter, tokenizer)
+    )
+    example = TrajectoryExample(
+        example_id="language_sft:joint",
+        prompt="Hello",
+        target_display="Hi there",
+        metadata={"cid_language_sft": True},
+    )
+    step = tensorizer.tensorize(example, -1, timestep=0.5)
+    assert step.targets.display_only_mask.tolist() == [True]
+    assert step.batch.slot_occupancy[0, 0, 0].item() == 1
+    assert step.batch.thought_semantic[0, 0].abs().sum().item() > 0
+    assert not step.targets.thought_mask.any()

@@ -3971,14 +3971,10 @@ class ILLaDATrajectoryTensorizer:
                 )
             input_retired_at = rollout_state.retired_at
 
-        if (
-            language_only
-            and self.adapter.config.backbone_protocol == "lfm-native"
-            and self.adapter.identity_path is not None
-        ):
-            # The frozen native path needs an occupied context for Display CE
-            # to reach its conditional correction. Use request-only semantic
-            # inputs, varying state geometry without inventing factual Thought.
+        if language_only and self.adapter.config.backbone_protocol == "lfm-native":
+            # Language replay must cover the request-only context also used by
+            # the joint path. It supplies inputs, not Thought supervision: targets
+            # remain Display-only and no factual/tool trajectory is invented.
             digest = hashlib.sha256(example.example_id.encode()).digest()
             request = example.prompt.strip()
             contexts = [(request[:384], CognitiveRole.PLAN)]

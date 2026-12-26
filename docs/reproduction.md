@@ -76,3 +76,10 @@ must not be described as a general language-quality fix.
 On one fixed 12-item held-out tool probe at step 78510, this control increased convergence
 from 7/12 to 12/12 while preserving all 12 numeric answers. This is a small diagnostic result,
 not a public benchmark claim.
+
+## Language conditioning in joint training
+
+Language SFT supplies Display-only supervision and must not create Thought targets. For both
+identity-preserving and joint LFM-native paths, its input includes a deterministic request-only
+Thought context. This keeps language replay aligned with occupied Thought states at inference
+without supervising factual or tool trajectories. The joint regression test covers this contract.
