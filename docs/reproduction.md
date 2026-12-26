@@ -65,3 +65,14 @@ For public scores use `scripts/prepare_public_benchmarks.py`,
 `scripts/run_public_benchmark_sweep.py`, and `scripts/score_public_benchmark_results.py`.
 Do not report a task metric unless language quality and runtime convergence are measured on
 the same checkpoint.
+
+## Experimental stability control
+
+`--preserve-stable-semantics` is an opt-in diagnostic control. It retains the semantic vector
+of a STABLE Thought cell only while no new percept is present and no explicit reopen targets
+that cell. New evidence and revisions still update the cell. It is disabled by default and
+must not be described as a general language-quality fix.
+
+On one fixed 12-item held-out tool probe at step 78510, this control increased convergence
+from 7/12 to 12/12 while preserving all 12 numeric answers. This is a small diagnostic result,
+not a public benchmark claim.

@@ -5,9 +5,15 @@ from importlib import import_module
 
 import pytest
 
-from cid.contracts import ArgumentDescriptor, ModelContext, SourceDescriptor
+from cid.contracts import (
+    ArgumentDescriptor,
+    ModelContext,
+    Observation,
+    Percept,
+    SourceDescriptor,
+)
 from cid.grounding import Anchor, AnchorKind, CognitiveLink, LinkRelation, ObjectKind, ObjectRef
-from cid.state import CognitiveField, DisplayCanvas, FactStore
+from cid.state import CellLifecycle, CognitiveField, DisplayCanvas, FactStore
 
 torch = pytest.importorskip("torch")
 cid_model = import_module("cid.model")
@@ -463,3 +469,54 @@ def test_materialized_live_semantics_share_model_batch_owner() -> None:
     assert second.slot == 1
     assert first.tensor.data_ptr() == output.thought_semantic[0, 0].data_ptr()
     assert second.tensor.data_ptr() == output.thought_semantic[0, 1].data_ptr()
+
+
+def test_stable_semantics_preserved_only_without_reopen_or_percept() -> None:
+    field = CognitiveField.empty(capacity=3, width=4)
+    field, cell_id = field.allocate(slot=0, semantic=(1.0, 0.0, 0.0, 0.0))
+    cells = list(field.cells)
+    cells[0] = replace(cells[0], lifecycle=cells[0].lifecycle.STABLE)
+    field = replace(field, cells=tuple(cells))
+    cells[0] = replace(cells[0], semantic=(0.0, 1.0, 0.0, 0.0))
+    proposed = replace(field, cells=tuple(cells))
+    materializer = CIDMaterializer(CIDMaterializerConfig(preserve_stable_semantics=True))
+    kept = materializer._preserve_stable_semantics(
+        previous=field, proposed=proposed, reopen_cells=()
+    )
+    assert kept.cells[0].semantic == (1.0, 0.0, 0.0, 0.0)
+    reopened = materializer._preserve_stable_semantics(
+        previous=field,
+        proposed=proposed,
+        reopen_cells=(ObjectRef.cell(cell_id),),
+    )
+    assert reopened.cells[0].semantic == (0.0, 1.0, 0.0, 0.0)
+
+
+def test_stable_semantics_default_disabled() -> None:
+    assert CIDMaterializerConfig().preserve_stable_semantics is False
+
+
+def test_stable_semantics_materialize_allows_new_percept_revision() -> None:
+    field = CognitiveField.empty(capacity=3, width=4)
+    field, cell_id = field.allocate(slot=0, semantic=(1.0, 0.0, 0.0, 0.0))
+    cells = list(field.cells)
+    cells[0] = replace(cells[0], lifecycle=CellLifecycle.STABLE)
+    field = replace(field, cells=tuple(cells))
+    output = make_output()
+    output.thought_semantic[0, 0] = torch.tensor([0.0, 1.0, 0.0, 0.0])
+    base = ModelContext(
+        facts=FactStore().snapshot(),
+        thought=field,
+        display=DisplayCanvas.masked(length=3, mask_token_id=5, eos_token_id=2),
+        sources=(SourceDescriptor(name="lookup", description="lookup"),),
+        percepts=(), step=0,
+    )
+    materializer = CIDMaterializer(CIDMaterializerConfig(preserve_stable_semantics=True))
+    without = materializer.materialize(output, base)
+    assert tuple(float(x) for x in without.thought.cells[0].semantic) == (1.0, 0.0, 0.0, 0.0)
+    percept = Percept(
+        binding_id="b", source="lookup", observation=Observation(value="new"),
+        target_cells=(ObjectRef.cell(cell_id),), target_display=(), projection_index=0,
+    )
+    with_new = materializer.materialize(output, replace(base, percepts=(percept,)))
+    assert tuple(float(x) for x in with_new.thought.cells[0].semantic) == (0.0, 1.0, 0.0, 0.0)

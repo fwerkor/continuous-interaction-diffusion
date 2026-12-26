@@ -185,6 +185,7 @@ class CIDMaterializerConfig:
     retrieval_similarity_threshold: float = DEFAULT_RETRIEVAL_SIMILARITY_THRESHOLD
     max_allocations_per_step: int = DEFAULT_MAX_ALLOCATIONS_PER_STEP
     max_age_s: float = DEFAULT_MATERIALIZED_MAX_AGE_S
+    preserve_stable_semantics: bool = False
 
     def __post_init__(self) -> None:
         for name in (
@@ -280,6 +281,12 @@ class CIDMaterializer:
         convergence = float(
             torch.sigmoid(output.convergence_logits[batch_index].float()).detach()
         )
+        if self.config.preserve_stable_semantics and not context.percepts:
+            thought = self._preserve_stable_semantics(
+                previous=context.thought,
+                proposed=thought,
+                reopen_cells=reopen_cells,
+            )
         display_stable = display.token_ids == context.display.token_ids
         display_has_boundary = (
             display.eos_token_id is None or display.eos_token_id in display.token_ids
@@ -331,6 +338,25 @@ class CIDMaterializer:
                 and convergence >= self.config.convergence_threshold
             ),
         )
+
+    @staticmethod
+    def _preserve_stable_semantics(
+        *,
+        previous: CognitiveField,
+        proposed: CognitiveField,
+        reopen_cells: tuple[ObjectRef, ...],
+    ) -> CognitiveField:
+        """Keep STABLE semantics fixed until evidence or an explicit reopen arrives."""
+        reopened = {ref.identifier for ref in reopen_cells}
+        cells = list(proposed.cells)
+        for slot, old in enumerate(previous.cells):
+            if (
+                old.lifecycle is CellLifecycle.STABLE
+                and old.cell_id not in reopened
+                and cells[slot].occupied
+            ):
+                cells[slot] = replace(cells[slot], semantic=old.semantic)
+        return replace(proposed, cells=tuple(cells))
 
     def _materialize_cells(
         self,

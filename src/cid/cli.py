@@ -1485,6 +1485,7 @@ def _benchmark(args: argparse.Namespace) -> None:
             retrieval_similarity_threshold=args.retrieval_similarity_threshold,
             max_allocations_per_step=args.max_allocations_per_step,
             max_age_s=args.max_age_s,
+            preserve_stable_semantics=args.preserve_stable_semantics,
         )
         runtime_config = RuntimeConfig(
             max_steps=args.max_steps,
@@ -4506,6 +4507,11 @@ def main() -> None:
             "fixed physical Display capacity for every benchmark task; defaults to the "
             "checkpoint display_canvas_tokens and never depends on target-answer length"
         ),
+    )
+    policy_tuning.add_argument(
+        "--preserve-stable-semantics",
+        action="store_true",
+        help="experimental: retain STABLE Thought semantics until new percept or reopen",
     )
     policy_tuning.add_argument(
         "--display-max-reveals-per-step", type=int, default=0,
