@@ -6,8 +6,11 @@ from pathlib import Path
 import pytest
 from test_training import TinyBackbone
 
-from cid.model import ILLaDACIDAdapter, ILLaDACIDConfig
-from cid.model.training import initialize_stage_b_from_fsdp_checkpoint
+from cid.model import (
+    ILLaDACIDAdapter,
+    ILLaDACIDConfig,
+    initialize_stage_b_from_fsdp_checkpoint,
+)
 
 
 def test_stage_b_initialization_rejects_non_fsdp_source(tmp_path: Path) -> None:
