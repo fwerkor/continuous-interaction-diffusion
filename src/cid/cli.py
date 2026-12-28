@@ -3100,6 +3100,7 @@ def _train_stage_b(args: argparse.Namespace) -> None:
         ILLaDATrajectoryTensorizer,
         balance_rollout_windows_by_semantic_task,
         initialize_stage_b_from_fsdp_checkpoint,
+        initialize_stage_b_from_fsdp_shards,
         load_cid_adapter_checkpoint,
         load_cid_adapter_from_pretrained,
         load_stage_b_checkpoint,
@@ -3376,7 +3377,7 @@ def _train_stage_b(args: argparse.Namespace) -> None:
                 torch_dtype=torch.float32,
                 low_cpu_mem_usage=True,
             )
-            if args.init_stage_b_checkpoint:
+            if args.init_stage_b_checkpoint and device_type != "cuda":
                 initialize_stage_b_from_fsdp_checkpoint(model, args.init_stage_b_checkpoint)
             if args.init_cid_checkpoint:
                 load_cid_adapter_checkpoint(
@@ -3444,6 +3445,10 @@ def _train_stage_b(args: argparse.Namespace) -> None:
                 no_sync_accumulation=args.fsdp_no_sync_accumulation,
                 aggressive_prefetch=args.fsdp_aggressive_prefetch,
             )
+            if args.init_stage_b_checkpoint and device_type == "cuda":
+                initialize_stage_b_from_fsdp_shards(
+                    training_model, adapter, args.init_stage_b_checkpoint
+                )
             gradient_clipper = training_model.clip_grad_norm_
         optimizer = torch.optim.AdamW(
             optimizer_groups,

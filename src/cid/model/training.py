@@ -7645,6 +7645,38 @@ def save_stage_b_checkpoint(
     dist.barrier()
 
 
+def initialize_stage_b_from_fsdp_shards(
+    model: torch.nn.Module,
+    adapter: ILLaDACIDAdapter,
+    path: str | Path,
+) -> dict[str, Any]:
+    """Load only local FSDP weights for a fresh optimizer, not a training resume.
+
+    The adapter was initialized from the base model before wrapping.  Loading
+    its local shards avoids reading a complete CPU model on every rank.
+    """
+    import torch.distributed as dist
+
+    if not dist.is_initialized():
+        raise RuntimeError("Stage B shard initialization requires an initialized process group")
+    source = Path(path)
+    metadata = json.loads((source / "metadata.json").read_text(encoding="utf-8"))
+    if metadata.get("kind") != "cid-stage-b-fsdp":
+        raise ValueError("initialization requires a Stage B FSDP checkpoint")
+    if metadata.get("neural_contract_version") != CID_NEURAL_CONTRACT_VERSION:
+        raise ValueError("Stage B checkpoint neural contract is incompatible")
+    if not _adapter_config_matches(metadata["adapter_config"], adapter.config):
+        raise ValueError("Stage B checkpoint adapter configuration does not match")
+    if metadata.get("model_state_layout") != "fsdp-sharded-dcp":
+        raise ValueError("initialization requires FSDP-sharded model state")
+    with _stage_b_sharded_state_dict_context(model):
+        model_state = model.state_dict()
+        state = {"model": model_state}
+        _stage_b_dcp_load(state, source / "distributed")
+        model.load_state_dict(state["model"])
+    return metadata
+
+
 def load_stage_b_checkpoint(
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,

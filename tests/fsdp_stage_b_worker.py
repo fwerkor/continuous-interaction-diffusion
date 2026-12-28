@@ -14,6 +14,7 @@ from cid.model import (
     ILLaDACIDAdapter,
     ILLaDACIDConfig,
     gather_stage_b_parameter_state,
+    initialize_stage_b_from_fsdp_shards,
     load_cid_adapter_parameter_state,
     load_stage_b_checkpoint,
     load_stage_b_model_checkpoint,
@@ -233,6 +234,27 @@ def main() -> None:
             expected_dataset_sha256="two-rank-smoke",
         )
         assert restored_trainer.marker == dist.get_rank() + 10
+
+        torch.manual_seed(999)
+        initialized_adapter = ILLaDACIDAdapter(
+            TinyBackbone(),
+            ILLaDACIDConfig(max_thought_slots=4, max_display_tokens=16),
+            freeze_backbone=False,
+        )
+        initialized = wrap_stage_b_fsdp(
+            initialized_adapter,
+            device_id=torch.device("cpu"),
+            compute_dtype=torch.bfloat16,
+        )
+        initialize_stage_b_from_fsdp_shards(initialized, initialized_adapter, checkpoint)
+        initialized_state = gather_stage_b_parameter_state(initialized, initialized_adapter)
+        restored_state = gather_stage_b_parameter_state(restored, restored_adapter)
+        if dist.get_rank() == 0:
+            assert initialized_state is not None and restored_state is not None
+            assert set(initialized_state) == set(restored_state)
+            for name, value in initialized_state.items():
+                torch.testing.assert_close(value, restored_state[name])
+        dist.barrier()
 
         restored_output = restored(make_batch())
         restored_loss = restored_output.thought_semantic.float().square().mean()
