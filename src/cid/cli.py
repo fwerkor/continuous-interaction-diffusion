@@ -2985,12 +2985,20 @@ def _init_stage_b_process_group(
     *,
     backend: str,
     world_size: int,
+    timeout_seconds: int | None = None,
 ) -> Path | None:
-    """Initialize torch.distributed, including direct single-process CPU launches."""
+    """Initialize torch.distributed, allowing for slow checkpoint initialization."""
     if dist.is_initialized():
         return None
+    init_timeout = None
+    if timeout_seconds is not None:
+        if timeout_seconds <= 0:
+            raise ValueError("Stage B initialization timeout must be positive")
+        from datetime import timedelta
+
+        init_timeout = timedelta(seconds=timeout_seconds)
     if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
-        dist.init_process_group(backend=backend)
+        dist.init_process_group(backend=backend, timeout=init_timeout)
         return None
     if world_size != 1:
         raise RuntimeError("multi-rank Stage B must be launched with torchrun")
@@ -3001,6 +3009,7 @@ def _init_stage_b_process_group(
         init_method=f"file://{rendezvous_dir / 'init'}",
         rank=0,
         world_size=1,
+        timeout=init_timeout,
     )
     return rendezvous_dir
 
@@ -3202,6 +3211,7 @@ def _train_stage_b(args: argparse.Namespace) -> None:
         dist,
         backend=backend,
         world_size=world_size,
+        timeout_seconds=args.stage_b_init_timeout_seconds,
     )
     rank = dist.get_rank()
     world_size = dist.get_world_size()
@@ -4942,6 +4952,12 @@ def main() -> None:
         help="initialize weights only from a sharded Stage B checkpoint; start a new optimizer",
     )
     train_full.add_argument("--dtype", choices=("bf16",), default="bf16")
+    train_full.add_argument(
+        "--stage-b-init-timeout-seconds",
+        type=int,
+        default=1800,
+        help="collective timeout for serial checkpoint loading before training",
+    )
     train_full.add_argument(
         "--epochs",
         type=int,

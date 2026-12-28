@@ -244,6 +244,28 @@ def test_stage_b_cpu_rejects_fp16_and_redundant_cpu_offload() -> None:
         )
 
 
+def test_stage_b_torchrun_initialization_uses_explicit_timeout(monkeypatch) -> None:
+    from datetime import timedelta
+
+    class FakeDist:
+        def __init__(self) -> None:
+            self.kwargs = None
+
+        def is_initialized(self) -> bool:
+            return False
+
+        def init_process_group(self, **kwargs) -> None:
+            self.kwargs = kwargs
+
+    dist = FakeDist()
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "3")
+    assert cli._init_stage_b_process_group(
+        dist, backend="nccl", world_size=3, timeout_seconds=1800
+    ) is None
+    assert dist.kwargs == {"backend": "nccl", "timeout": timedelta(seconds=1800)}
+
+
 def test_stage_b_single_process_cpu_initializes_local_gloo(monkeypatch) -> None:
     torch = pytest.importorskip("torch")
     dist = torch.distributed
