@@ -600,10 +600,14 @@ export LANGUAGE_DATA=data/language-sft-train.jsonl OUT=runs/native-joint
 CUDA_VISIBLE_DEVICES=0,1,2 scripts/train-native-joint.sh
 ```
 
-Use a new output directory for a fresh run. To resume the same run, append
-`--resume "$OUT/stage-b-latest"` to the command. The launcher uses three GPU
-ranks by default. Existing identity-preserving checkpoints keep their own
-architecture. They cannot initialize this joint adapter directly.
+Use a new output directory for a fresh run. The launcher reads
+`configs/cid-v1-0.4b-native-joint.sh`: three GPU ranks, micro-batch 1, target
+global batch 36, and checkpoints every 50 steps by default. Environment values
+override the recipe; `EPOCHS=1` selects the teacher-stage course. To resume the
+same run, append `--resume "$OUT/stage-b-latest"` without changing its
+training geometry. Existing identity-preserving checkpoints keep their own
+architecture. They cannot initialize this joint adapter directly. See
+`docs/reproduction.md` for the exact current configuration.
 
 ### Stage B full-parameter training
 

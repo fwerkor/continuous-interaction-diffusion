@@ -1,0 +1,30 @@
+# Default CID-v1-0.4B joint full-parameter training configuration.
+# This file is sourced by scripts/train-native-joint.sh. Values are environment
+# defaults, so a machine may override them before invoking the launcher.
+#
+# The source of truth is the run-b1 recipe resumed on 2026-12-31. It preserves
+# the tight Display canvas used by that optimizer; surplus-canvas sampling is
+# available as an explicit new-experiment override, not a silent resume change.
+GPUS="${GPUS:-3}"
+EPOCHS="${EPOCHS:-3}"
+TEACHER_FORCING_EPOCHS="${TEACHER_FORCING_EPOCHS:-1}"
+ROLLOUT_RAMP_EPOCHS="${ROLLOUT_RAMP_EPOCHS:-2}"
+ROLLOUT_HORIZON="${ROLLOUT_HORIZON:-3}"
+MICRO_BATCH_SIZE="${MICRO_BATCH_SIZE:-1}"
+TARGET_GLOBAL_BATCH_SIZE="${TARGET_GLOBAL_BATCH_SIZE:-36}"
+CHECKPOINT_EVERY_STEPS="${CHECKPOINT_EVERY_STEPS:-50}"
+LOG_EVERY_STEPS="${LOG_EVERY_STEPS:-5}"
+DISPLAY_CANVAS_TOKENS="${DISPLAY_CANVAS_TOKENS:-64}"
+DISPLAY_CANVAS_SLACK_MAX="${DISPLAY_CANVAS_SLACK_MAX:-1}"
+DISPLAY_CANVAS_SLACK_LIMIT="${DISPLAY_CANVAS_SLACK_LIMIT:-256}"
+LEARNING_RATE="${LEARNING_RATE:-1e-4}"
+BACKBONE_LR_SCALE="${BACKBONE_LR_SCALE:-.03}"
+EMBEDDING_LR_SCALE="${EMBEDDING_LR_SCALE:-.005}"
+WEIGHT_DECAY="${WEIGHT_DECAY:-.01}"
+WARMUP_RATIO="${WARMUP_RATIO:-.01}"
+WSD_DECAY_RATIO="${WSD_DECAY_RATIO:-.10}"
+MIN_LEARNING_RATE_RATIO="${MIN_LEARNING_RATE_RATIO:-.10}"
+MAX_GRAD_NORM="${MAX_GRAD_NORM:-1}"
+SEED="${SEED:-0}"
+LANGUAGE_SFT_TOKEN_FRACTION="${LANGUAGE_SFT_TOKEN_FRACTION:-.20}"
+LANGUAGE_SFT_MAX_PROMPT_TOKENS="${LANGUAGE_SFT_MAX_PROMPT_TOKENS:-1024}"

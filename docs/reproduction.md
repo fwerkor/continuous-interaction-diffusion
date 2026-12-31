@@ -8,16 +8,25 @@ paths are wrong. `scripts/train-native-joint.sh` always prepends its own `src/` 
 ## Joint Stage B training
 
 Set `MODEL`, `TRAIN_DATA`, `VAL_DATA`, `LANGUAGE_DATA`, `OUT`, `GPUS`, and `PYTHON`, then run
-`scripts/train-native-joint.sh`. The default configuration preserves the original tight-canvas
-run. For new runs, `DISPLAY_CANVAS_SLACK_MAX=8` enables surplus-canvas sampling. The sampled capacity is
+`scripts/train-native-joint.sh`. It loads `configs/cid-v1-0.4b-native-joint.sh` by default:
+three GPU ranks, three epochs, teacher-forcing epoch 1, rollout-ramp epoch 2, micro-batch 1,
+target global batch 36, tight 64-token Display canvas, and checkpoints every 50 optimizer steps.
+These values reproduce the current `run-b1` recipe; no machine-local source snapshot is required.
+Environment variables override the defaults before the launcher is invoked. For the independent
+source-complete teacher-stage course, use `EPOCHS=1`; it does not produce autonomous-rollout
+evidence. `CID_TRAINING_CONFIG` may name an additional shell fragment for a partial override.
+For new experiments, `DISPLAY_CANVAS_SLACK_MAX=8` enables surplus-canvas sampling. The sampled capacity is
 bounded by `--display-canvas-slack-limit` (256 by default), so long-form answers are not
 multiplied into oversized canvases. It never truncates a target and never shrinks an
 autonomous rollout canvas. This covers short answers on larger preallocated canvases without switching
 to the ordered-window initialization.
 
-Resume with the same world size and `scripts/train-native-joint.sh --resume CHECKPOINT`.
+Resume with the same world size, micro-batch geometry, curriculum and optimizer semantics:
+`scripts/train-native-joint.sh --resume CHECKPOINT`. Do not use the former micro-batch 3 or
+300-step checkpoint interval as an implicit resume override; they are historical settings.
 The trainer checkpoint carries the data order and both random-number streams, including the
-canvas sampling stream.
+canvas sampling stream. Updating the launcher does not hot-switch a running process: the existing
+process keeps its loaded source and command-line configuration until a deliberate resume.
 
 ## Portable Hugging Face release
 
