@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from dataclasses import asdict
 from pathlib import Path
@@ -15,6 +16,7 @@ from cid.model.huggingface import build_unified_cid_config
 from cid.model.illada import ILLaDACIDConfig
 from cid.model.loading import (
     backbone_identity_matches,
+    backbone_source_identity,
     load_cid_adapter_from_pretrained,
     load_cid_tokenizer,
     tokenizer_identity_matches,
@@ -37,6 +39,30 @@ def stage_a_config(raw: dict[str, Any]) -> ILLaDACIDConfig:
     }.items():
         values.setdefault(k, v)
     return ILLaDACIDConfig(**values)
+
+
+def pinned_hub_base_matches(base: Path, repo_id: str, identity: str) -> bool:
+    """Verify a cached immutable HF revision or its content-identical offline copy."""
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    expected, sep, revision = identity.removeprefix("hf:").rpartition("@")
+    if not sep or expected != repo_id or not re.fullmatch("[0-9a-fA-F]{40}", revision):
+        return False
+    try:
+        reference = Path(
+            snapshot_download(repo_id=repo_id, revision=revision, local_files_only=True)
+        )
+    except LocalEntryNotFoundError:
+        return False
+
+    # Trust the installed Hub cache, not a user-supplied directory name.
+    def sources(root: Path) -> dict[str, str]:
+        return {str(f.relative_to(root)): file_sha256(f) for f in root.rglob("*.py")}
+
+    return backbone_source_identity(str(base)) == backbone_source_identity(
+        str(reference)
+    ) and sources(base) == sources(reference)
 
 
 def export_stage_a(
@@ -67,6 +93,10 @@ def export_stage_a(
     if raw.get("neural_contract_version") != 6:
         raise ValueError("requires Stage A neural contract v6")
     cfg = stage_a_config(raw)
+    identity = raw["backbone"].get("identity")
+    pinned = isinstance(identity, str) and identity.startswith("hf:")
+    if pinned and not pinned_hub_base_matches(base, base_model_id, identity):
+        raise ValueError("Stage A pinned HF base is unavailable offline or does not match")
     tok = load_cid_tokenizer(str(base), local_files_only=True)
     adapter = load_cid_adapter_from_pretrained(
         str(base),
@@ -91,8 +121,8 @@ def export_stage_a(
             adapter.vocab_size,
             adapter.mask_token_id,
         )
-        or not geometry.get("identity")
-        or not backbone_identity_matches(adapter, geometry["identity"])
+        or not identity
+        or (not pinned and not backbone_identity_matches(adapter, identity))
     ):
         raise ValueError("Stage A base geometry/identity mismatch")
     if not tokenizer_identity_matches(tok, raw["tokenizer_identity"]):

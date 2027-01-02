@@ -50,7 +50,9 @@ def _local_backbone_files(source: Path) -> tuple[Path, tuple[Path, ...]]:
             "model*.bin",
         ):
             candidates.extend(source.glob(pattern))
-    files = tuple(sorted({path.resolve() for path in candidates if path.is_file()}))
+    # Hub snapshot filenames link into a sibling blobs/ directory. Hash their
+    # bytes under their logical snapshot names, as with a copied checkout.
+    files = tuple(sorted({path for path in candidates if path.is_file()}))
     if not files:
         raise ValueError(f"local backbone source contains no model files: {source}")
     return root, files

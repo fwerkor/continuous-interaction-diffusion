@@ -122,3 +122,38 @@ def test_stage_a_and_display_sidecar_export(tmp_path: Path, tied: bool):
     assert set(dict(loaded.cid_adapter.named_parameters())) == set(dict(a.named_parameters()))
     for k, v in a.named_parameters():
         assert torch.equal(v, dict(loaded.cid_adapter.named_parameters())[k]), k
+
+
+def test_offline_pinned_hub_source_accepts_verified_copy_only(tmp_path, monkeypatch):
+    import shutil
+
+    from huggingface_hub import constants
+
+    from cid.release_stage_a import pinned_hub_base_matches
+
+    commit = "a" * 40
+    repo = "org/test"
+    cache = tmp_path / "models--org--test"
+    snap = cache / "snapshots" / commit
+    blob = cache / "blobs" / "dummy"
+    snap.mkdir(parents=True)
+    blob.parent.mkdir()
+    blob.write_bytes(b"weights")
+    (snap / "model.safetensors").symlink_to(blob)
+    (snap / "config.json").write_text("{}")
+    (snap / "modeling.py").write_text("# original")
+    copied = tmp_path / "copied"
+    shutil.copytree(snap, copied)
+
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+    identity = f"hf:{repo}@{commit}"
+    assert pinned_hub_base_matches(snap, repo, identity)
+    assert pinned_hub_base_matches(copied, repo, identity)
+    assert not pinned_hub_base_matches(copied, "different/org", identity)
+    assert not pinned_hub_base_matches(copied, repo, f"hf:{repo}@{'b' * 40}")
+    assert not pinned_hub_base_matches(copied, repo, f"hf:{repo}@main")
+    (copied / "modeling.py").write_text("# changed")
+    assert not pinned_hub_base_matches(copied, repo, identity)
+    (copied / "modeling.py").write_text("# original")
+    (copied / "model.safetensors").write_bytes(b"changed")
+    assert not pinned_hub_base_matches(copied, repo, identity)

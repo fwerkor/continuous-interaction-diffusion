@@ -34,3 +34,5 @@ python scripts/export_stage_a_hf_release.py A.pt ORIGINAL_BASE NEW_RELEASE NAME 
 ```
 
 For a trained Stage C Display-only residual, add `--stage-c C.pt --expected-stage-a-sha256 A_SHA --expected-stage-c-sha256 C_SHA`. The residual's rank, scale and both input digests are recorded, and its parameters are included in the unified safetensors. A normal offline AutoModel load or matching `cid.cli benchmark --checkpoint-kind release` instantiates it automatically; do not separately attach the same sidecar. C is not a full-model update. Confirm both digests were selected as a valid pair from the training manifest. Use an untouched final release target; if export fails, discard the incomplete new directory and retry.
+
+If Stage A records a Hub ID and commit, make that precise revision available in the local Hugging Face cache (HF_HUB_CACHE). The supplied base may be the cached snapshot itself or a copy with matching model/config bytes and Python files. No online resolution or branch-name fallback is performed.
