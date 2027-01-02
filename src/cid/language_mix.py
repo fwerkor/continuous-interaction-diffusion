@@ -141,17 +141,18 @@ def _cid_window_token_budget(
     # Auxiliary correction windows deliberately process the same source transition
     # again. Count their reference-token exposure separately; the ordinary cache
     # and dedup behavior are unchanged for existing curricula.
-    if any(window.native_revision_course for window in windows):
-        regular = tuple(window for window in windows if not window.native_revision_course)
-        auxiliary = tuple(
-            replace(window, native_revision_course=False)
-            for window in windows if window.native_revision_course
-        )
+    if any(window.native_revision_course or window.native_need_route for window in windows):
         kwargs = dict(protocol=protocol, cid_data_path=cid_data_path,
                       cid_sha256=cid_sha256, cache_dir=cache_dir)
-        a = _cid_window_token_budget(regular, tokenizer, **kwargs)
-        b = _cid_window_token_budget(auxiliary, tokenizer, **kwargs)
-        return a[0] + b[0], a[1] + b[1]
+        groups = ([], [], [])
+        for window in windows:
+            group = 1 if window.native_revision_course else 2 if window.native_need_route else 0
+            groups[group].append(replace(
+                window, native_revision_course=False, native_need_route=False
+            ) if group else window)
+        counts = [_cid_window_token_budget(tuple(group), tokenizer, **kwargs)
+                  for group in groups if group]
+        return sum(x[0] for x in counts), sum(x[1] for x in counts)
     indexed: dict[tuple[int, int], set[int]] = defaultdict(set)
     inline: dict[int, tuple[TrajectoryExample, set[int]]] = {}
     for window in windows:

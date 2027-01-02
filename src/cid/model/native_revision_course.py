@@ -42,6 +42,7 @@ class NativeRevisionCourse:
             raise ValueError("native revision course requires its selected Stage B parent")
         elif lineage_sha:
             raise ValueError("native revision course lineage SHA provided without manifest")
+        self.selected_weight_sha = data["collection"]["release_weight_sha"]
         self.mask_id, self.eos_id = data["mask_id"], data["eos_id"]
         self.entries = {}
         self.counts = Counter()
