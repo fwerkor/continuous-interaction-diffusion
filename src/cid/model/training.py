@@ -86,7 +86,12 @@ from cid.model.materialize import (
 )
 from cid.model.native_engine import cuda_engine, native_engine
 from cid.model.native_reference import corrupt_native_reference
-from cid.model.tensors import CIDTensorBatch, CIDTensorOutput, build_percept_routing_masks
+from cid.model.tensors import (
+    CIDTensorBatch,
+    CIDTensorOutput,
+    build_percept_routing_masks,
+    live_slot_occupancy,
+)
 from cid.reclamation import retired_reclamation_candidates
 from cid.runtime.bindings import canonical_work_key
 from cid.state import (
@@ -4752,7 +4757,10 @@ class ILLaDATrajectoryTensorizer:
         other_literal_ids = self._encode_display_text(other_literal).flatten()
         # Equal tokenized literal widths preserve matched Thought corruption
         # geometry; differing reply lengths are still handled by the scheduler.
-        if not own_literal_ids.numel() or own_literal_ids.numel() != other_literal_ids.numel():
+        if (
+            not own_literal_ids.numel() or own_literal_ids.numel() != other_literal_ids.numel()
+            or torch.equal(own_literal_ids, other_literal_ids)
+        ):
             return None
         def contains(rows: Tensor) -> bool:
             size = int(own_literal_ids.numel())
@@ -4767,17 +4775,33 @@ class ILLaDATrajectoryTensorizer:
         if not reachable and batch.thought_ids is not None:
             slots = [
                 cell.slot for cell in current
-                if pattern.search(cell.semantic_text)
+                if cell.lifecycle is not CellLifecycle.RETIRED
+                and pattern.search(cell.semantic_text)
                 and (cell.roles.get(CognitiveRole.PERCEPT, 0.0) > 0
                      or cell.roles.get(CognitiveRole.CONCLUSION, 0.0) > 0)
             ]
             if slots:
-                reachable = contains(batch.thought_ids[0, slots])
+                live = live_slot_occupancy(batch.slot_occupancy, batch.lifecycle_features)
+                thought_rows = batch.thought_ids[0, slots][live[0, slots, 0] > 0]
+                # Ordered forward excludes retired slots and tokens after the
+                # first EOS. Physically retained values in either are not
+                # readable by Display, even if their IDs still exist.
+                visible = thought_rows.eq(self.adapter.eos_token_id).cumsum(-1).eq(0)
+                reachable = contains(thought_rows.masked_fill(~visible, self.adapter.mask_token_id))
         if not reachable:
             return None
         alternative_ids = self._encode_display_text(alternative)
         width = int(alternative_ids.shape[1])
-        target_width = int(target_ids.eq(self.adapter.eos_token_id).long().argmax(1).item())
+        target_eos = target_ids.eq(self.adapter.eos_token_id)
+        if int(target_eos.sum()) != 1 or not width:
+            return None
+        target_width = int(target_eos.long().argmax(1).item())
+        if (
+            bool(target_ids[:, :target_width].eq(self.adapter.mask_token_id).any())
+            or bool(alternative_ids.eq(self.adapter.mask_token_id).any())
+            or bool(alternative_ids.eq(self.adapter.eos_token_id).any())
+        ):
+            return None
         # Both complete targets need identical bucket geometry and a spare EOS
         # position. No enlarged canvas or padding leak on one side only.
         granularity = max(1, self.display_canvas_tokens)
@@ -4786,11 +4810,13 @@ class ILLaDATrajectoryTensorizer:
             or max(width, target_width) + 2 > target_ids.shape[1]
         ):
             return None
-        if float(torch.rand((), device=target_ids.device, generator=generator)) >= 0.5:
-            return None  # retain genuine normal steady-state examples
         counterfactual_ids = torch.full_like(target_ids, self.adapter.mask_token_id)
         counterfactual_ids[:, :width] = alternative_ids
         counterfactual_ids[:, width] = self.adapter.eos_token_id
+        if torch.equal(target_ids, counterfactual_ids):
+            return None
+        if float(torch.rand((), device=target_ids.device, generator=generator)) >= 0.5:
+            return None  # retain genuine normal steady-state examples
         return self.scheduler.corrupt_preallocated_counterfactual(
             target_ids, counterfactual_ids, timestep,
             denoising_steps=denoising_steps, generator=generator,
