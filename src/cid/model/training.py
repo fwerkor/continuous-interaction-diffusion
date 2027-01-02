@@ -96,6 +96,36 @@ from cid.state import (
 )
 
 
+@torch.no_grad()
+def _gradient_total_norm(gradients: tuple[Tensor, ...]) -> Tensor:
+    """L2 norm including all parameter gradients, also on supported older PyTorch."""
+    native = getattr(torch.nn.utils, "get_total_norm", None)
+    if native is not None:
+        return native(gradients)
+    if not gradients:
+        return torch.tensor(0.0)
+    device = gradients[0].device
+    norms = torch.stack(
+        tuple(torch.linalg.vector_norm(gradient.detach(), 2).to(device) for gradient in gradients)
+    )
+    return torch.linalg.vector_norm(norms, 2)
+
+
+@torch.no_grad()
+def _clip_gradients_with_total_norm(
+    parameters: tuple[torch.nn.Parameter, ...], max_norm: float, gradient_norm: Tensor,
+) -> None:
+    """Clip using the previously verified norm, avoiding a second reduction."""
+    native = getattr(torch.nn.utils, "clip_grads_with_norm_", None)
+    if native is not None:
+        native(parameters, max_norm, gradient_norm)
+        return
+    coefficient = (max_norm / (gradient_norm + 1e-6)).clamp(max=1.0)
+    for parameter in parameters:
+        if parameter.grad is not None:
+            parameter.grad.mul_(coefficient.to(parameter.grad.device))
+
+
 def _adapter_config_matches(saved: dict[str, Any], config: Any) -> bool:
     return {"backbone_protocol": "cid", "thought_tokens": 0, **saved} == asdict(config)
 
@@ -3193,10 +3223,10 @@ class CIDTrainer:
 
         if self.gradient_clipper is None:
             gradients = tuple(parameter.grad for parameter in parameters)
-            gradient_norm = torch.nn.utils.get_total_norm(gradients)
+            gradient_norm = _gradient_total_norm(gradients)
             local_norm_finite = bool(torch.isfinite(gradient_norm.detach()).all())
             if local_norm_finite:
-                torch.nn.utils.clip_grads_with_norm_(
+                _clip_gradients_with_total_norm(
                     parameters,
                     self.config.max_grad_norm,
                     gradient_norm,
@@ -3220,7 +3250,7 @@ class CIDTrainer:
                             device=self.tensorizer.text_encoder.device,
                             dtype=torch.float32,
                         )
-                        torch.nn.utils.clip_grads_with_norm_(
+                        _clip_gradients_with_total_norm(
                             parameters,
                             self.config.max_grad_norm,
                             gradient_norm,

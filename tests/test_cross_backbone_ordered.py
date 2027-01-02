@@ -137,3 +137,22 @@ def test_generic_ordered_legacy_heads_migration_is_explicit(tmp_path):
         if name in dict(old.output_heads.named_parameters()):
             torch.testing.assert_close(new.output_heads.state_dict()[name], value)
     torch.testing.assert_close(new.native_joint.positions, before)
+
+
+
+def test_gradient_norm_and_clip_on_older_torch(monkeypatch):
+    from cid.model.training import _clip_gradients_with_total_norm, _gradient_total_norm
+
+    monkeypatch.delattr(torch.nn.utils, "get_total_norm", raising=False)
+    monkeypatch.delattr(torch.nn.utils, "clip_grads_with_norm_", raising=False)
+    a = torch.nn.Parameter(torch.zeros(2))
+    b = torch.nn.Parameter(torch.zeros(1))
+    a.grad = torch.tensor([3.0, 4.0])
+    b.grad = torch.tensor([12.0])
+    norm = _gradient_total_norm((a.grad, b.grad))
+    torch.testing.assert_close(norm, torch.tensor(13.0))
+    _clip_gradients_with_total_norm((a, b), 6.5, norm)
+    torch.testing.assert_close(a.grad, torch.tensor([1.5, 2.0]))
+    torch.testing.assert_close(b.grad, torch.tensor([6.0]))
+    assert torch.isinf(_gradient_total_norm((torch.tensor([float("inf")]),)))
+    assert _gradient_total_norm(()).item() == 0
