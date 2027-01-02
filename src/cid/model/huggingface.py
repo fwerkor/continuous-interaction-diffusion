@@ -53,7 +53,7 @@ class CIDConfig(PretrainedConfig):
         ):
             raise ValueError("neural contract v6 requires semantic_head_version=2")
 
-        supported_backbones = {"lfm2", "llada", *AR_CID_MODEL_TYPES}
+        supported_backbones = {"lfm2", "llada", "illada", *AR_CID_MODEL_TYPES}
         if (
             self.backbone_config
             and self.backbone_config.get("model_type") not in supported_backbones
@@ -104,7 +104,7 @@ class CIDModel(PreTrainedModel):
             backbone_config = Lfm2Config.from_dict(backbone_values)
             backbone = Lfm2BidirectionalForMaskedLM(backbone_config)
             adapter_class = LFMCIDAdapter
-        elif model_type == "llada":
+        elif model_type in {"llada", "illada"}:
             # Diffusion backbones use their upstream configuration/model code,
             # not the autoregressive CID wrapper. Keep that implementation
             # alongside the portable CID config/model files in the release.
@@ -202,7 +202,7 @@ class CIDModel(PreTrainedModel):
 def _diffusion_backbone_from_config(
     backbone_values: Mapping[str, Any], model_type: str
 ) -> PreTrainedModel:
-    """Construct LLaDA-MoE without relying on its training-time loader."""
+    """Construct a dense or MoE diffusion backbone without its training-time loader."""
 
     config_values = dict(backbone_values)
     config_values.pop("auto_map", None)
@@ -210,9 +210,15 @@ def _diffusion_backbone_from_config(
     if model_type == "llada":
         from cid.model.moe_remote import load_moe_remote_code
 
-        LLaDAConfig, LLaDAMoEModelLM = load_moe_remote_code()
-        config = LLaDAConfig.from_dict(config_values)
-        backbone = LLaDAMoEModelLM(config)
+        config_cls, model_cls = load_moe_remote_code()
+    elif model_type == "illada":
+        from cid.model.configuration_illada import ILLaDAConfig
+        from cid.model.modeling_illada import ILLaDAForCausalLM
+
+        config_cls, model_cls = ILLaDAConfig, ILLaDAForCausalLM
+    else:
+        raise ValueError(f"unsupported diffusion backbone: {model_type!r}")
+    backbone = model_cls(config_cls.from_dict(config_values))
     if not isinstance(backbone, PreTrainedModel):
         raise TypeError("diffusion backbone must be a transformers PreTrainedModel")
     return backbone

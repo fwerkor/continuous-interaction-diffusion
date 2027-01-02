@@ -37,7 +37,10 @@ asyncio_mode = "auto"
 
 [tool.ruff]
 # Upstream LLaDA-MoE sources are kept verbatim; exercised by offline round-trip tests.
-extend-exclude = ["src/cid/model/configuration_lladamoe.py", "src/cid/model/modeling_lladamoe.py"]
+extend-exclude = [
+    "src/cid/model/configuration_lladamoe.py", "src/cid/model/modeling_lladamoe.py",
+    "src/cid/model/configuration_illada.py", "src/cid/model/modeling_illada.py",
+]
 line-length = 100
 target-version = "py310"
 
