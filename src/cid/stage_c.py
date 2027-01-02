@@ -199,6 +199,12 @@ def export_nemotron_sft(
     return counts
 
 
+def _display_reference(answer: str, adapter: Any) -> str:
+    # Native LFM terminates with lexical markup. Its final CID EOS cell is
+    # transport-only: absent from backbone attention and never a CE target.
+    return answer + "\n[/Answer]" if adapter.config.backbone_protocol == "lfm-native" else answer
+
+
 def make_display_batch(
     tensorizer: Any,
     thought: Any,
@@ -213,7 +219,9 @@ def make_display_batch(
     from cid.state import DisplayCanvas, FactSnapshot
 
     adapter = tensorizer.adapter
-    target = tensorizer.text_encoder.tokenize(example.answer, add_special_tokens=False)
+    target = tensorizer.text_encoder.tokenize(
+        _display_reference(example.answer, adapter), add_special_tokens=False
+    )
     count = int(target.shape[1])
     if count < 1 or count + 1 > min(maximum_tokens, adapter.config.max_display_tokens):
         raise ValueError("Stage C answer exceeds Display training token budget")
@@ -233,20 +241,29 @@ def make_display_batch(
             max(adapter.config.display_canvas_tokens, count + 1),
         )
         clean = torch.full((1, size), mask_id, dtype=torch.long, device=device)
-        clean[:, :count] = target
-        clean[:, count] = eos_id
         denoising_steps = 8
         index = int(torch.randint(0, denoising_steps, (), generator=generator, device=device))
         timestep = torch.tensor(
             [denoising_noise_level(index, denoising_steps)],
             device=device,
         )
-        corruption = tensorizer.scheduler.corrupt_preallocated_display(
-            clean,
-            timestep,
-            generator=generator,
-        )
-        ids, labels, display_noise = (corruption.token_ids, corruption.labels, corruption.noise)
+        if adapter.config.backbone_protocol == "lfm-native":
+            from cid.model.native_reference import corrupt_native_reference
+
+            ids, labels, noise = corrupt_native_reference(
+                target, clean, mask_id=mask_id, eos_id=eos_id, timestep=float(timestep),
+                generator=generator, denoising_steps=denoising_steps,
+            )
+            display_noise = torch.full((1, size, 1), noise, device=device)
+        else:
+            clean[:, :count] = target
+            clean[:, count] = eos_id
+            corruption = tensorizer.scheduler.corrupt_preallocated_display(
+                clean, timestep, generator=generator,
+            )
+            ids, labels, display_noise = (
+                corruption.token_ids, corruption.labels, corruption.noise,
+            )
     else:
         # Full-sequence denoising remains a control objective; the main objective
         # instead models inference states with a live EOS boundary.
@@ -519,7 +536,9 @@ def train_stage_c(args: Any) -> None:
         seen = 0
         for example in examples:
             try:
-                answer_ids = encoder.tokenize(example.answer, add_special_tokens=False)
+                answer_ids = encoder.tokenize(
+                    _display_reference(example.answer, adapter), add_special_tokens=False
+                )
                 prompt_ids = encoder.tokenize(example.prompt, add_special_tokens=True)
                 answer_length = int(answer_ids.shape[1])
                 canvas_length = max(adapter.config.display_canvas_tokens, answer_length + 1)
