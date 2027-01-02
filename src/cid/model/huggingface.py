@@ -22,7 +22,7 @@ class CIDConfig(PretrainedConfig):
     """Hugging Face configuration for a complete CID inference checkpoint."""
 
     model_type = "cid"
-    is_composition = True
+    is_composition = False
 
     def __init__(
         self,
@@ -30,12 +30,17 @@ class CIDConfig(PretrainedConfig):
         backbone_config: Mapping[str, Any] | None = None,
         adapter_config: Mapping[str, Any] | None = None,
         semantic_embedding: Mapping[str, Any] | None = None,
-        neural_contract_version: int = 6,        base_model: str | None = None,
+        neural_contract_version: int = 6,
+        base_model: str | None = None,
         release_name: str | None = None,
         **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)
         self.backbone_config = dict(backbone_config or {})
+        if self.backbone_config.get("model_type") == "llada":
+            self.backbone_config.setdefault("tie_word_embeddings", False)
+        if "tie_word_embeddings" in self.backbone_config:
+            kwargs["tie_word_embeddings"] = bool(self.backbone_config["tie_word_embeddings"])
+        super().__init__(**kwargs)
         self.adapter_config = dict(adapter_config or {})
         self.semantic_embedding = dict(semantic_embedding or {})
         self.neural_contract_version = int(neural_contract_version)
@@ -48,14 +53,12 @@ class CIDConfig(PretrainedConfig):
         ):
             raise ValueError("neural contract v6 requires semantic_head_version=2")
 
-        supported_backbones = {"lfm2", *AR_CID_MODEL_TYPES}
+        supported_backbones = {"lfm2", "llada", *AR_CID_MODEL_TYPES}
         if (
             self.backbone_config
             and self.backbone_config.get("model_type") not in supported_backbones
         ):
-            raise ValueError(
-                "unified CID checkpoints support LFM2, Llama, and Qwen3 backbones"
-            )
+            raise ValueError("unified CID checkpoints support LFM2, Llama, and Qwen3 backbones")
         if self.semantic_embedding:
             required = {
                 "format_version",
@@ -80,6 +83,7 @@ class CIDModel(PreTrainedModel):
     config_class = CIDConfig
     base_model_prefix = "adapter"
     main_input_name = "batch"
+
     def __init__(self, config: CIDConfig) -> None:
         super().__init__(config)
         if not config.backbone_config:
@@ -100,6 +104,12 @@ class CIDModel(PreTrainedModel):
             backbone_config = Lfm2Config.from_dict(backbone_values)
             backbone = Lfm2BidirectionalForMaskedLM(backbone_config)
             adapter_class = LFMCIDAdapter
+        elif model_type == "llada":
+            # Diffusion backbones use their upstream configuration/model code,
+            # not the autoregressive CID wrapper. Keep that implementation
+            # alongside the portable CID config/model files in the release.
+            backbone = _diffusion_backbone_from_config(backbone_values, model_type)
+            adapter_class = ILLaDACIDAdapter
         elif model_type in AR_CID_MODEL_TYPES:
             if backbone_values.get("mask_token_id") is None:
                 raise ValueError("unified autoregressive CID backbone must define mask_token_id")
@@ -111,7 +121,10 @@ class CIDModel(PreTrainedModel):
         else:
             raise ValueError(f"unsupported unified CID backbone: {model_type!r}")
 
-        adapter_config = ILLaDACIDConfig(**config.adapter_config)
+        adapter_values = config.adapter_config
+        if not isinstance(adapter_values, ILLaDACIDConfig):
+            adapter_values = ILLaDACIDConfig(**adapter_values)
+        adapter_config = adapter_values
         self.adapter = adapter_class(backbone, config=adapter_config, freeze_backbone=False)
         if config.neural_contract_version < 5:
             self.adapter.external_fusion.percept_residual = False
@@ -126,6 +139,14 @@ class CIDModel(PreTrainedModel):
             torch.empty(expected_shape, dtype=_torch_dtype(str(semantic["dtype"]))),
             persistent=True,
         )
+
+    def tie_weights(self) -> None:
+        if self.config.backbone_config.get("tie_word_embeddings") is False:
+            # An untied output head is an independent parameter even when a
+            # generic outer PretrainedConfig defaults to tied embeddings.
+            self.config.tie_word_embeddings = False
+            return
+        return super().tie_weights()
 
     @property
     def cid_adapter(self) -> ILLaDACIDAdapter:
@@ -178,6 +199,25 @@ class CIDModel(PreTrainedModel):
         )
 
 
+def _diffusion_backbone_from_config(
+    backbone_values: Mapping[str, Any], model_type: str
+) -> PreTrainedModel:
+    """Construct LLaDA-MoE without relying on its training-time loader."""
+
+    config_values = dict(backbone_values)
+    config_values.pop("auto_map", None)
+    config_values.pop("architectures", None)
+    if model_type == "llada":
+        from cid.model.moe_remote import load_moe_remote_code
+
+        LLaDAConfig, LLaDAMoEModelLM = load_moe_remote_code()
+        config = LLaDAConfig.from_dict(config_values)
+        backbone = LLaDAMoEModelLM(config)
+    if not isinstance(backbone, PreTrainedModel):
+        raise TypeError("diffusion backbone must be a transformers PreTrainedModel")
+    return backbone
+
+
 def load_cid_model_from_pretrained(
     model_name_or_path: str | Path,
     **from_pretrained_kwargs: Any,
@@ -211,13 +251,14 @@ def build_unified_cid_config(
     if backbone_values.get("model_type") == "lfm2":
         backbone_values.setdefault("mask_token_id", LFM2_MASK_TOKEN_ID)
         backbone_values.setdefault("eos_token_id", LFM2_EOS_TOKEN_ID)
+    elif backbone_values.get("model_type") in {"illada", "llada"}:
+        # The upstream remote-code modules are shipped with the portable release.
+        pass
     elif backbone_values.get("model_type") in AR_CID_MODEL_TYPES:
         if backbone_values.get("mask_token_id") is None:
             raise ValueError("autoregressive CID backbone config must define mask_token_id")
     else:
-        raise ValueError(
-            f"unsupported unified CID backbone: {backbone_values.get('model_type')!r}"
-        )
+        raise ValueError(f"unsupported unified CID backbone: {backbone_values.get('model_type')!r}")
     backbone_values["use_cache"] = False
     backbone_values.pop("auto_map", None)
     backbone_values.pop("architectures", None)

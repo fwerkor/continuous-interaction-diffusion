@@ -12,22 +12,31 @@ from typing import Any
 import torch
 import torch.distributed.checkpoint as dcp
 from safetensors import safe_open
-from safetensors.torch import save_model
+from safetensors.torch import save_file, save_model
 
 from cid.model.huggingface import CIDModel, build_unified_cid_config
 from cid.model.illada import ILLaDACIDConfig
-from cid.model.loading import load_cid_adapter_from_pretrained
+from cid.model.loading import load_cid_adapter_from_pretrained, load_cid_tokenizer
+from cid.release_portable import write_portable_modules
 
-REMOTE_CONFIGURATION = 'from cid.model.huggingface import CIDConfig\n\n__all__ = ["CIDConfig"]\n'
-REMOTE_MODELING = 'from cid.model.huggingface import CIDModel\n\n__all__ = ["CIDModel"]\n'
 RELEASE_FILES = (
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "special_tokens_map.json",
-    "chat_template.jinja",
     "LICENSE",
     ".gitattributes",
 )
+
+
+def save_release_tokenizer(
+    tokenizer: Any, output: Path, mask_token_id: int, eos_token_id: int
+) -> None:
+    """Persist the exact inference vocabulary and registered MASK/EOS IDs."""
+    if tokenizer.mask_token_id is None:
+        mask = tokenizer.convert_ids_to_tokens(mask_token_id)
+        if mask is None or tokenizer.convert_tokens_to_ids(mask) != mask_token_id:
+            raise ValueError("trained mask token is absent from the base tokenizer")
+        tokenizer.mask_token = mask
+    if tokenizer.mask_token_id != mask_token_id or tokenizer.eos_token_id != eos_token_id:
+        raise ValueError("tokenizer mask/EOS differ from the trained CID contract")
+    tokenizer.save_pretrained(output)
 
 
 def file_sha256(path: Path) -> str:
@@ -77,9 +86,16 @@ def export_stage_b_checkpoint(
     dcp.load(state, checkpoint_id=checkpoint / "distributed")
     training_state = state["model"]
     assert metadata["backbone"]["identity"] == adapter._cid_backbone_identity
+    # Preserve the actual trained vocabulary and structural IDs, not unconverted AR metadata.
+    vocab_size = adapter.vocab_size
+    mask_token_id, eos_token_id = adapter.mask_token_id, adapter.eos_token_id
     del adapter
 
     backbone_config = json.loads((base_model / "config.json").read_text(encoding="utf-8"))
+    backbone_config.update(
+        vocab_size=vocab_size, mask_token_id=mask_token_id, eos_token_id=eos_token_id
+    )
+    tokenizer = load_cid_tokenizer(str(base_model), local_files_only=True)
     semantic = torch.load(
         checkpoint / "semantic-embedding.pt", map_location="cpu", weights_only=False
     )
@@ -110,15 +126,23 @@ def export_stage_b_checkpoint(
     if output.exists():
         raise FileExistsError(f"release output already exists: {output}")
     output.mkdir(parents=True)
-    # lm_head.weight is tied to embed_tokens.weight and stored only once.
-    save_model(model, str(output / "model.safetensors"), metadata={"format": "pt"})
+    if backbone_config.get("model_type") == "llada" and not backbone_config.get(
+        "tie_word_embeddings", False
+    ):
+        # LLaDA-MoE has an independent LM head. save_model removes duplicate
+        # storage as if it were LFM's tied head, silently dropping lm_head.
+        save_file(model.state_dict(), str(output / "model.safetensors"), metadata={"format": "pt"})
+    else:
+        # LFM's tied lm_head.weight is stored only once.
+        save_model(model, str(output / "model.safetensors"), metadata={"format": "pt"})
     config.save_pretrained(output)
-    (output / "configuration_cid.py").write_text(REMOTE_CONFIGURATION, encoding="utf-8")
-    (output / "modeling_cid.py").write_text(REMOTE_MODELING, encoding="utf-8")
+    write_portable_modules(output)
     for name in RELEASE_FILES:
         source = base_model / name
         if source.exists():
             shutil.copy2(source, output / name)
+
+    save_release_tokenizer(tokenizer, output, mask_token_id, eos_token_id)
 
     with safe_open(output / "model.safetensors", framework="pt") as handle:
         saved_keys = list(handle.keys())
@@ -172,7 +196,5 @@ def export_stage_b_checkpoint(
         "trainer_state": {"epoch": epoch},
         "inference_code_commit": source_commit(),
     }
-    (output / "cid_config.json").write_text(
-        json.dumps(release, indent=2) + "\n", encoding="utf-8"
-    )
+    (output / "cid_config.json").write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
     return release
