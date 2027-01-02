@@ -2069,6 +2069,7 @@ def _train_stage_a(args: argparse.Namespace) -> None:
                     args.init_cid_checkpoint,
                     tokenizer=load_cid_tokenizer(args.model),
                     expected_semantic_pooling=args.semantic_pooling,
+                    allow_ordered_warmstart=getattr(args, "warmstart_legacy_heads", False),
                 )
             return model.to(device)
 
@@ -3399,6 +3400,7 @@ def _train_stage_b(args: argparse.Namespace) -> None:
                     args.init_cid_checkpoint,
                     tokenizer=tokenizer,
                     expected_semantic_pooling=args.semantic_pooling,
+                    allow_ordered_warmstart=getattr(args, "warmstart_legacy_heads", False),
                     # Stage B starts a NEW optimizer. Older Stage A weights
                     # remain valid initialization even if its teacher-label
                     # semantics predate the current contract. Only resuming
@@ -4706,6 +4708,10 @@ def main() -> None:
         "--init-cid-checkpoint",
         help="Stage A weight-only warm start; reset optimizer and training cursor",
     )
+    train.add_argument(
+        "--warmstart-legacy-heads", action="store_true",
+        help="with --init-cid-checkpoint, explicitly transfer legacy heads to cid-ordered",
+    )
     train.add_argument("--device", choices=("auto", "cuda", "npu", "cpu"), default="auto")
     train.add_argument("--dtype", choices=("bf16", "fp32"), default="bf16")
     train.add_argument("--epochs", type=int, default=1)
@@ -4906,7 +4912,7 @@ def main() -> None:
     train.add_argument(
         "--display-initialization",
         choices=("legacy", "window", "preallocated"), default=None,
-        help="Default: preallocated for lfm-native or identity-preserving, otherwise legacy",
+        help="Preallocated for ordered protocols or identity-preserving; otherwise legacy",
     )
     train.add_argument("--thought-tokens", type=int, default=0)
     train.add_argument("--identity-initial-mask-tokens", type=int, default=8)
@@ -4919,7 +4925,9 @@ def main() -> None:
     train.add_argument("--max-display-tokens", type=int, default=1536)
     train.add_argument("--display-canvas-tokens", type=int, default=64)
     train.add_argument(
-        "--backbone-protocol", choices=("cid", "cid-answer", "lfm-native"), default="cid"
+        "--backbone-protocol",
+        choices=("cid", "cid-answer", "lfm-native", "cid-ordered"),
+        default="cid",
     )
     train.add_argument("--seed", type=int, default=0)
     train.add_argument("--max-examples", type=int)
@@ -4971,6 +4979,10 @@ def main() -> None:
     )
     train_full.add_argument("--resume")
     train_full.add_argument("--init-cid-checkpoint")
+    train_full.add_argument(
+        "--warmstart-legacy-heads", action="store_true",
+        help="with --init-cid-checkpoint, explicitly transfer legacy heads to cid-ordered",
+    )
     train_full.add_argument(
         "--init-stage-b-checkpoint",
         help="initialize weights only from a sharded Stage B checkpoint; start a new optimizer",
@@ -5100,7 +5112,7 @@ def main() -> None:
     train_full.add_argument(
         "--display-initialization",
         choices=("legacy", "window", "preallocated"), default=None,
-        help="Default: preallocated for lfm-native or identity-preserving, otherwise legacy",
+        help="Preallocated for ordered protocols or identity-preserving; otherwise legacy",
     )
     train_full.add_argument("--thought-tokens", type=int, default=0)
     train_full.add_argument("--identity-initial-mask-tokens", type=int, default=8)
@@ -5128,7 +5140,9 @@ def main() -> None:
         help="absolute capacity limit for surplus-canvas sampling (default: 256)",
     )
     train_full.add_argument(
-        "--backbone-protocol", choices=("cid", "cid-answer", "lfm-native"), default="cid"
+        "--backbone-protocol",
+        choices=("cid", "cid-answer", "lfm-native", "cid-ordered"),
+        default="cid",
     )
     train_full.add_argument(
         "--freeze-backbone", action="store_true",

@@ -10,12 +10,16 @@ from cid.model.allocation import prefix_allocation_mask
 from cid.model.tensors import CIDTensorBatch, CIDTensorOutput, live_slot_occupancy
 
 
-def _packed_forward(decoder, seed: Tensor, valid: Tensor) -> Tensor:
-    """Keep physical slot IDs outside LFM's local convolutions and rotary positions."""
+def _packed_forward(
+    adapter, seed: Tensor, valid: Tensor, sample_mask: Tensor | None,
+) -> tuple[Tensor, Tensor | None]:
+    """Keep physical slot IDs outside local convolutions and rotary positions."""
     lengths = valid.sum(1)
     width = int(lengths.max())
     if not width or bool((lengths == 0).any()):
         raise ValueError("each joint sequence needs at least one live input")
+    if width > adapter.max_position_embeddings:
+        raise ValueError("packed Thought, evidence, prompt and Display exceed context capacity")
     # A masked hole inside the prompt or prefix still breaks a short convolution.
     # Compact each row, apply one common forward, then restore the original slots.
     order = valid.long().argsort(dim=1, descending=True, stable=True)[:, :width]
@@ -23,11 +27,11 @@ def _packed_forward(decoder, seed: Tensor, valid: Tensor) -> Tensor:
     positions = torch.arange(width, device=seed.device).expand(seed.size(0), -1).contiguous()
     keys = positions < lengths[:, None]
     packed = seed.gather(1, indices).masked_fill(~keys.unsqueeze(-1), 0)
-    result = decoder(
-        inputs_embeds=packed, attention_mask=keys, position_ids=positions, return_dict=True,
-    ).last_hidden_state
+    result, auxiliary_loss = adapter.forward_backbone(
+        packed, keys, positions, sample_mask=sample_mask,
+    )
     result = result.masked_fill(~keys.unsqueeze(-1), 0)
-    return result.new_zeros(seed.shape).scatter(1, indices, result)
+    return result.new_zeros(seed.shape).scatter(1, indices, result), auxiliary_loss
 
 
 def _routed_mean(memory: Tensor, padding: Tensor | None, routes: Tensor | None) -> Tensor:
@@ -79,14 +83,16 @@ class NativeJointPath(nn.Module):
         display_keys = adapter._valid_keys(
             batch.display_padding_mask, batch_size=b, length=display_len, device=device,
         )
-        end = display_keys.long().sum(1, keepdim=True) - 1
-        if bool((end < 0).any()) or not bool(
-            batch.display_ids.gather(1, end).eq(adapter.eos_token_id).all()
-        ):
-            raise ValueError("lfm-native requires logical EOS at each Display end")
-        # Only the transport sentinel is absent. An editable earlier EOS occupies
-        # a MASK position so that moving it does not shift the rest of the canvas.
-        display_keys = display_keys.scatter(1, end, False)
+        native_lfm = adapter.config.backbone_protocol == "lfm-native"
+        if native_lfm:
+            end = display_keys.long().sum(1, keepdim=True) - 1
+            if bool((end < 0).any()) or not bool(
+                batch.display_ids.gather(1, end).eq(adapter.eos_token_id).all()
+            ):
+                raise ValueError("lfm-native requires logical EOS at each Display end")
+            # Only the transport sentinel is absent. An editable earlier EOS occupies
+            # a MASK position so that moving it does not shift the rest of the canvas.
+            display_keys = display_keys.scatter(1, end, False)
         lifecycle = batch.lifecycle_features
         if lifecycle is None:
             lifecycle = prompt.new_zeros(b, slots, adapter.config.num_lifecycles)
@@ -146,7 +152,16 @@ class NativeJointPath(nn.Module):
                     routes = routes & batch.percept_thought_mask
                 if batch.percept_padding_mask is not None:
                     routes = routes & ~batch.percept_padding_mask.unsqueeze(1)
-                keys = (evidence.ge(0) & routes.any(1).unsqueeze(2)).flatten(1)
+                literal_routes = routes.any(1)
+                if not native_lfm and batch.percept_display_mask is not None:
+                    # A Display-only observation must also reach the shared decoder,
+                    # rather than only enter the pooled residual.
+                    literal_routes = literal_routes | (
+                        batch.percept_display_mask & display_keys.unsqueeze(2)
+                    ).any(1)
+                if batch.percept_padding_mask is not None:
+                    literal_routes = literal_routes & ~batch.percept_padding_mask
+                keys = (evidence.ge(0) & literal_routes.unsqueeze(2)).flatten(1)
                 literals = adapter.input_embeddings(evidence.flatten(1).masked_fill(~keys, 0))
                 prefix = torch.cat((prefix, literals), 1)
                 prefix_keys = torch.cat((prefix_keys, keys), 1)
@@ -154,7 +169,9 @@ class NativeJointPath(nn.Module):
             prefix, prompt, condition(display, batch.percept_display_mask),
         ), 1)
         valid = torch.cat((prefix_keys, prompt_keys, display_keys), 1)
-        hidden = _packed_forward(adapter.hidden_backbone(), seed, valid)
+        hidden, auxiliary_loss = _packed_forward(
+            adapter, seed, valid, batch.sample_mask,
+        )
         # Vacant slots never enter the attention keys or change native language
         # logits. Distinct queries can propose different cells on the first step.
         query = self.slot_queries.weight[:slots].expand(b, -1, -1)
@@ -177,6 +194,7 @@ class NativeJointPath(nn.Module):
             source_memory=batch.source_memory.to(dtype),
             source_padding_mask=batch.source_padding_mask,
         )
+        output.auxiliary_loss = auxiliary_loss
         if self.positions is not None:
             # The same native LM head writes parallel Thought positions.
             # Allocation creates a blank canvas, visible from the next pass.

@@ -84,6 +84,13 @@ def _prompt_tokens(tokenizer: Any, prompt: str, protocol: str) -> int:
             tokenize=False,
             add_generation_prompt=True,
         )
+    if protocol == "cid-ordered" and getattr(tokenizer, "chat_template", None):
+        prompt = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        return _token_count(tokenizer, prompt)
     count = _token_count(tokenizer, prompt, special=True)
     return count + (1 if protocol == "cid-answer" else 0)
 

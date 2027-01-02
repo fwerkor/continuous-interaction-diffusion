@@ -96,6 +96,36 @@ from cid.state import (
 )
 
 
+@torch.no_grad()
+def _gradient_total_norm(gradients: tuple[Tensor, ...]) -> Tensor:
+    """L2 norm including all parameter gradients, also on supported older PyTorch."""
+    native = getattr(torch.nn.utils, "get_total_norm", None)
+    if native is not None:
+        return native(gradients)
+    if not gradients:
+        return torch.tensor(0.0)
+    device = gradients[0].device
+    norms = torch.stack(
+        tuple(torch.linalg.vector_norm(gradient.detach(), 2).to(device) for gradient in gradients)
+    )
+    return torch.linalg.vector_norm(norms, 2)
+
+
+@torch.no_grad()
+def _clip_gradients_with_total_norm(
+    parameters: tuple[torch.nn.Parameter, ...], max_norm: float, gradient_norm: Tensor,
+) -> None:
+    """Clip using the previously verified norm, avoiding a second reduction."""
+    native = getattr(torch.nn.utils, "clip_grads_with_norm_", None)
+    if native is not None:
+        native(parameters, max_norm, gradient_norm)
+        return
+    coefficient = (max_norm / (gradient_norm + 1e-6)).clamp(max=1.0)
+    for parameter in parameters:
+        if parameter.grad is not None:
+            parameter.grad.mul_(coefficient.to(parameter.grad.device))
+
+
 def _adapter_config_matches(saved: dict[str, Any], config: Any) -> bool:
     return {"backbone_protocol": "cid", "thought_tokens": 0, **saved} == asdict(config)
 
@@ -3193,10 +3223,10 @@ class CIDTrainer:
 
         if self.gradient_clipper is None:
             gradients = tuple(parameter.grad for parameter in parameters)
-            gradient_norm = torch.nn.utils.get_total_norm(gradients)
+            gradient_norm = _gradient_total_norm(gradients)
             local_norm_finite = bool(torch.isfinite(gradient_norm.detach()).all())
             if local_norm_finite:
-                torch.nn.utils.clip_grads_with_norm_(
+                _clip_gradients_with_total_norm(
                     parameters,
                     self.config.max_grad_norm,
                     gradient_norm,
@@ -3220,7 +3250,7 @@ class CIDTrainer:
                             device=self.tensorizer.text_encoder.device,
                             dtype=torch.float32,
                         )
-                        torch.nn.utils.clip_grads_with_norm_(
+                        _clip_gradients_with_total_norm(
                             parameters,
                             self.config.max_grad_norm,
                             gradient_norm,
@@ -3573,8 +3603,9 @@ def load_cid_adapter_checkpoint(
     tokenizer: Any | None = None,
     expected_semantic_pooling: str | None = None,
     require_current_supervision: bool = False,
+    allow_ordered_warmstart: bool = False,
 ) -> CIDTrainerState:
-    """Load neural weights for inference, optionally enforcing training supervision."""
+    """Load neural weights, optionally warming a new ordered path from legacy heads."""
 
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     if checkpoint.get("format_version") not in CIDTrainer.SUPPORTED_CHECKPOINT_VERSIONS:
@@ -3606,8 +3637,46 @@ def load_cid_adapter_checkpoint(
     ):
         raise ValueError("checkpoint backbone geometry does not match this adapter")
     _validate_tokenizer_identity(checkpoint.get("tokenizer_identity"), tokenizer)
-    if not _adapter_config_matches(checkpoint["adapter_config"], adapter.config):
-        raise ValueError("checkpoint CID adapter configuration does not match this adapter")
+    saved_config = checkpoint["adapter_config"]
+    if not _adapter_config_matches(saved_config, adapter.config):
+        # This opt-in is for a new training run, never inference or an optimizer
+        # resume. Only identical output-head architecture and base identities
+        # carry over; the ordered path and optimizer must learn from scratch.
+        ordered_config = {
+            **saved_config,
+            "backbone_protocol": "cid-ordered",
+            "thought_tokens": adapter.config.thought_tokens,
+            "display_initialization": "preallocated",
+        }
+        if not (
+            allow_ordered_warmstart
+            and saved_config.get("backbone_protocol", "cid") == "cid"
+            and adapter.config.backbone_protocol == "cid-ordered"
+            and _adapter_config_matches(ordered_config, adapter.config)
+        ):
+            raise ValueError("checkpoint CID adapter configuration does not match this adapter")
+        source = checkpoint["model_state"]
+        heads = {
+            name: source[name]
+            for name, _ in adapter.named_parameters()
+            if name.startswith("output_heads.") and name in source
+        }
+        expected = {
+            name for name, parameter in adapter.named_parameters()
+            if name.startswith("output_heads.") and parameter.requires_grad
+        }
+        if expected != heads.keys():
+            raise ValueError("legacy checkpoint does not contain all compatible CID output heads")
+        load_cid_adapter_parameter_state(adapter, heads)
+        import warnings
+
+        warnings.warn(
+            "ordered warm start: loaded legacy CID output heads only; "
+            "ordered Thought/evidence path and optimizer retain fresh initialisation",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return CIDTrainerState()
 
     missing = load_cid_adapter_open_state(adapter, checkpoint["model_state"])
     if missing:
@@ -4380,6 +4449,14 @@ class ILLaDATrajectoryTensorizer:
                 display_input_ids, dtype=torch.bool
             )
             display_answer_position_mask[:, -1] = False
+
+        if (
+            self.adapter.config.backbone_protocol == "cid-ordered"
+            and DISPLAY_UNKNOWN_MARKER in target_display
+        ):
+            # Partial drafts are not a stop target. Teach EOS only from a
+            # known complete reply, not a transport boundary before evidence.
+            display_labels[display_labels == self.eos_token_id] = -100
 
         if target_display == DISPLAY_UNKNOWN_MARKER:
             # The trailing EOS in the transport encoding of a wholly unknown

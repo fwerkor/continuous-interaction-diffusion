@@ -271,8 +271,15 @@ class ILLaDATextEncoder:
                 add_generation_prompt=True,
             )
             return self.tokenize(template, add_special_tokens=True)
+        if protocol == "cid-ordered" and getattr(self.tokenizer, "chat_template", None):
+            template = self.tokenizer.apply_chat_template(
+                [{"role": "user", "content": text}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            return self.tokenize(template, add_special_tokens=False)
         ids = self.tokenize(text, add_special_tokens=True)
-        if protocol == "cid":
+        if protocol in {"cid", "cid-ordered"}:
             return ids
         if protocol != "cid-answer":
             raise ValueError(f"unsupported CID prompt protocol: {protocol}")
