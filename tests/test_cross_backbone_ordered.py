@@ -156,3 +156,68 @@ def test_gradient_norm_and_clip_on_older_torch(monkeypatch):
     torch.testing.assert_close(b.grad, torch.tensor([6.0]))
     assert torch.isinf(_gradient_total_norm((torch.tensor([float("inf")]),)))
     assert _gradient_total_norm(()).item() == 0
+
+
+def test_ordered_language_corruption_matches_noise_and_has_backbone_gradients():
+    from test_stage_ab_language_mix import ToyTokenizer
+
+    from cid.data import ThoughtTarget, TrajectoryExample
+    from cid.model.losses import cid_loss
+    from cid.model.training import CIDTrainer, CIDTrainerConfig, ILLaDATrajectoryTensorizer
+
+    adapter = ILLaDACIDAdapter(TinyILLaDABackbone(), ordered_config(), freeze_backbone=False)
+    tokenizer = ToyTokenizer()
+    tensorizer = ILLaDATrajectoryTensorizer(adapter, tokenizer)
+    example = TrajectoryExample(
+        example_id="language_sft:test", prompt="Tell me", target_display="abcdefgh",
+        metadata={"cid_language_sft": True},
+    )
+    for timestep in (0.25, 1.0):
+        sample = tensorizer.tensorize(
+            example, -1, timestep=timestep, generator=torch.Generator().manual_seed(102),
+        )
+        assert torch.all(sample.batch.display_noise == timestep)
+        ids = sample.batch.display_ids
+        if timestep == 1.0:
+            assert torch.all(ids[:, :-1] == adapter.mask_token_id)
+            assert torch.all(ids[:, -1] == adapter.eos_token_id)
+        else:
+            assert torch.any(
+                (ids[:, :-1] != adapter.mask_token_id) & (ids[:, :-1] != adapter.eos_token_id)
+            )
+        output = adapter(sample.batch)
+        loss = cid_loss(output, sample.targets)
+        assert loss.total.detach().isfinite()
+        assert loss.total.detach() > 0
+        loss.total.backward()
+        assert adapter.backbone.decoder.projection.weight.grad is not None
+        assert adapter.backbone.decoder.projection.weight.grad.abs().sum() > 0
+        assert not any(
+            p.grad is not None for n, p in adapter.named_parameters() if "need_head" in n
+        )
+        adapter.zero_grad(set_to_none=True)
+
+    # Ordinary bootstrap still starts in the previously established all-MASK
+    # state at noise 1, regardless of sampled augmentation timestep.
+    ordinary = replace(
+        example, example_id="cid:test", metadata={},
+        thought_targets=(ThoughtTarget(step=0, slot=0, cell_id="c", semantic_text="Think"),),
+    )
+    initial = tensorizer.tensorize(
+        ordinary, -1, timestep=0.25, generator=torch.Generator().manual_seed(102),
+    )
+    assert torch.all(initial.batch.display_noise == 1)
+    assert initial.batch.display_ids.eq(adapter.eos_token_id).sum() == 1
+    assert torch.all(
+        initial.batch.display_ids.masked_select(initial.batch.display_ids.ne(adapter.eos_token_id))
+        == adapter.mask_token_id
+    )
+
+    trainer = CIDTrainer(adapter, tensorizer, CIDTrainerConfig(seed=102))
+    trainer.generator.manual_seed(102)
+    base = [trainer._sample_timestep() for _ in range(1024)]
+    trainer.generator.manual_seed(102)
+    mixture = [trainer._sample_timestep(language_sft=True) for _ in range(1024)]
+    assert 0.45 < mixture.count(1.0) / len(mixture) < 0.55
+    expected = [1.0 if x < 0.525 else 0.05 + 2.0 * (x - 0.525) for x in base]
+    assert mixture == pytest.approx(expected)
