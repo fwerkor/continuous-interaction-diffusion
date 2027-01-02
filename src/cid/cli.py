@@ -5006,7 +5006,10 @@ def main() -> None:
     train.add_argument("--thought-tokens", type=int, default=0)
     train.add_argument(
         "--ordered-preserve-backbone-dtype", action="store_true",
-        help="opt in to native decoder input dtype preservation for cid-ordered (legacy checkpoints are unchanged)",
+        help=(
+            "opt in to native decoder input dtype preservation for cid-ordered; "
+            "legacy checkpoints are unchanged"
+        ),
     )
     train.add_argument("--identity-initial-mask-tokens", type=int, default=8)
     train.add_argument(
@@ -5218,7 +5221,10 @@ def main() -> None:
     train_full.add_argument("--thought-tokens", type=int, default=0)
     train_full.add_argument(
         "--ordered-preserve-backbone-dtype", action="store_true",
-        help="opt in to native decoder input dtype preservation for cid-ordered (legacy checkpoints are unchanged)",
+        help=(
+            "opt in to native decoder input dtype preservation for cid-ordered; "
+            "legacy checkpoints are unchanged"
+        ),
     )
     train_full.add_argument("--identity-initial-mask-tokens", type=int, default=8)
     train_full.add_argument(

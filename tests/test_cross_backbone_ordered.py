@@ -469,6 +469,7 @@ def test_ordered_native_dtype_opt_in_preserves_seed_and_routed_evidence(family, 
 
 def test_ordered_dtype_contract_is_backward_compatible_and_portable():
     from dataclasses import asdict
+
     from cid.model.huggingface import CIDConfig
     from cid.model.training import _adapter_config_matches
     previous = ordered_config(semantic_head_version=2)
@@ -482,17 +483,27 @@ def test_ordered_dtype_contract_is_backward_compatible_and_portable():
     for raw, expected in ((legacy, False), (asdict(opt_in), True)):
         hf = CIDConfig(adapter_config=raw)
         restored = CIDConfig.from_dict(hf.to_dict())
-        assert ILLaDACIDConfig(**restored.adapter_config).ordered_preserve_backbone_dtype is expected
+        assert (
+            ILLaDACIDConfig(**restored.adapter_config).ordered_preserve_backbone_dtype is expected
+        )
     with pytest.raises(ValueError, match="requires cid-ordered"):
         ILLaDACIDConfig(ordered_preserve_backbone_dtype=True)
 
 
 def test_old_ordered_checkpoint_missing_dtype_field_keeps_exact_logits(tmp_path):
     from test_training import TinyTokenizer
-    from cid.model.training import CIDTrainer, CIDTrainerConfig, ILLaDATrajectoryTensorizer, load_cid_adapter_checkpoint
+
+    from cid.model.training import (
+        CIDTrainer,
+        CIDTrainerConfig,
+        ILLaDATrajectoryTensorizer,
+        load_cid_adapter_checkpoint,
+    )
 
     torch.manual_seed(287)
-    old = ILLaDACIDAdapter(TinyILLaDABackbone().to(torch.bfloat16), ordered_config(), freeze_backbone=True).eval()
+    old = ILLaDACIDAdapter(
+        TinyILLaDABackbone().to(torch.bfloat16), ordered_config(), freeze_backbone=True,
+    ).eval()
     old.set_cid_modules_dtype(torch.float32)
     batch = make_batch(batch_size=1, thought_slots=2, display_length=6)
     batch.display_ids.fill_(old.mask_token_id)
@@ -506,7 +517,9 @@ def test_old_ordered_checkpoint_missing_dtype_field_keeps_exact_logits(tmp_path)
     raw = torch.load(path, map_location="cpu", weights_only=False)
     raw["adapter_config"].pop("ordered_preserve_backbone_dtype")
     torch.save(raw, path)
-    new = ILLaDACIDAdapter(old.backbone, ILLaDACIDConfig(**raw["adapter_config"]), freeze_backbone=True).eval()
+    new = ILLaDACIDAdapter(
+        old.backbone, ILLaDACIDConfig(**raw["adapter_config"]), freeze_backbone=True,
+    ).eval()
     new.set_cid_modules_dtype(torch.float32)
     load_cid_adapter_checkpoint(new, path, tokenizer=tokenizer)
     assert not new.config.ordered_preserve_backbone_dtype
