@@ -4762,6 +4762,9 @@ class ILLaDATrajectoryTensorizer:
             or torch.equal(own_literal_ids, other_literal_ids)
         ):
             return None
+        for ids in (own_literal_ids, other_literal_ids):
+            if bool((ids.eq(self.adapter.mask_token_id) | ids.eq(self.adapter.eos_token_id)).any()):
+                return None
         def contains(rows: Tensor) -> bool:
             size = int(own_literal_ids.numel())
             return bool(
@@ -4797,7 +4800,8 @@ class ILLaDATrajectoryTensorizer:
             return None
         target_width = int(target_eos.long().argmax(1).item())
         if (
-            bool(target_ids[:, :target_width].eq(self.adapter.mask_token_id).any())
+            not target_width
+            or bool(target_ids[:, :target_width].eq(self.adapter.mask_token_id).any())
             or bool(alternative_ids.eq(self.adapter.mask_token_id).any())
             or bool(alternative_ids.eq(self.adapter.eos_token_id).any())
         ):
