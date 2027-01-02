@@ -116,7 +116,11 @@ class CIDModel(PreTrainedModel):
             config_values = dict(backbone_values)
             config_values.pop("model_type", None)
             backbone_config = AutoConfig.for_model(model_type, **config_values)
-            backbone = AutoModelForCausalLM.from_config(backbone_config)
+            # from_config otherwise silently inherits the *base* config dtype (often bf16)
+            # and drops FP32 master-weight precision when a trained release is constructed.
+            backbone = AutoModelForCausalLM.from_config(
+                backbone_config, torch_dtype=torch.get_default_dtype()
+            )
             adapter_class = ILLaDACIDAdapter
         else:
             raise ValueError(f"unsupported unified CID backbone: {model_type!r}")

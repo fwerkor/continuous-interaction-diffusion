@@ -234,6 +234,7 @@ def test_hf_release_cold_load_independent_of_checkout(tmp_path: Path, family: st
             tie_word_embeddings=False,
         ).to_dict()
         config.backbone_config["mask_token_id"] = 63
+        config.backbone_config["dtype"] = "bfloat16"
     elif family == "illada":
         config.backbone_config = dict(
             model_type="illada",
@@ -277,6 +278,11 @@ def test_hf_release_cold_load_independent_of_checkout(tmp_path: Path, family: st
         "AutoModel": "modeling_cid.CIDModel",
     }
     model = CIDModel(config).eval()
+    if family == "llama":
+        assert model.cid_adapter.input_embeddings.weight.dtype == torch.float32
+        # Not representable in BF16: restoring through the upstream config must not round it.
+        with torch.no_grad():
+            model.cid_adapter.input_embeddings.weight[3, 0] = 0.12345678
     model.semantic_embedding_weight.zero_()
     release = tmp_path / "release"
     model.save_pretrained(release, safe_serialization=True)
@@ -317,6 +323,9 @@ assert m.config.backbone_config['mask_token_id']==c.backbone_config['mask_token_
 if m.config.backbone_config['model_type']=='llada':
     bb=m.cid_adapter.backbone
     assert bb.lm_head.weight.data_ptr()!=bb.get_input_embeddings().weight.data_ptr()
+if m.config.backbone_config['model_type']=='llama':
+    w=m.cid_adapter.input_embeddings.weight
+    assert w.dtype==torch.float32 and abs(w[3,0].item()-0.12345678)<1e-8
 if m.config.backbone_config['model_type']=='illada':
     bb=m.cid_adapter.backbone
     assert bb.get_output_embeddings().weight.data_ptr()==bb.get_input_embeddings().weight.data_ptr()
