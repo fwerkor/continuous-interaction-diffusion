@@ -112,28 +112,68 @@ def test_course_mismatch_or_unreceived_event_is_rejected(tmp_path):
                       torch.full((1, 8), 16), mask_id=16, eos_id=7, vocab_size=100)
 
 
-def test_explicit_continuation_provenance_and_checkpoint_files(tmp_path):
+@pytest.mark.parametrize("launch_key", ("parent_portable_sha", "parent_selected_weight_sha"))
+def test_explicit_continuation_provenance_and_checkpoint_files(tmp_path, launch_key):
     _, _, data, p = _fixture(tmp_path)
     launch = tmp_path / "stage1-launch.json"
-    launch.write_text(json.dumps({
-        "parent_dcp": "parent", "parent_portable_sha": "selected-parent-sha",
-    }))
+    launch_data = {"parent_dcp": "parent", launch_key: "selected-parent-sha"}
+    launch.write_text(json.dumps(launch_data))
     ck = tmp_path / "descendant"
     ck.mkdir()
     (ck / "distributed").mkdir()
     (ck / "distributed/model").write_bytes(b"weights")
     (ck / "metadata.json").write_bytes(b"metadata")
+    proof = tmp_path / "export.json"
+    proof.write_text(
+        json.dumps({"checkpoint": str(ck), "weight_sha256": "child", "all_finite": True})
+    )
     manifest = tmp_path / "lineage.json"
-    manifest.write_text(json.dumps({
-        "format": "cid-native-revision-lineage-v1",
-        "course_sha256": _sha(p), "selected_parent": data["parent_dcp"],
-        "selected_weight_sha256": "selected-parent-sha", "checkpoint": str(ck),
-        "stage1_launch_path": str(launch), "stage1_launch_sha256": _sha(launch),
-        "files": {"distributed/model": _sha(ck / "distributed/model"),
-                  "metadata.json": _sha(ck / "metadata.json")},
-    }))
+    manifest.write_text(
+        json.dumps(
+            {
+                "format": "cid-native-revision-lineage-v1",
+                "course_sha256": _sha(p),
+                "selected_parent": data["parent_dcp"],
+                "selected_weight_sha256": "selected-parent-sha",
+                "checkpoint": str(ck),
+                "stage1_launch_path": str(launch),
+                "stage1_launch_sha256": _sha(launch),
+                "export_provenance_path": str(proof),
+                "export_provenance_sha256": _sha(proof),
+                "checkpoint_weight_sha256": "child",
+                "files": {
+                    "distributed/model": _sha(ck / "distributed/model"),
+                    "metadata.json": _sha(ck / "metadata.json"),
+                },
+            }
+        )
+    )
     course = _load(p, data, init_checkpoint=ck, lineage_path=manifest, lineage_sha=_sha(manifest))
     assert course.lineage_sha256 == _sha(manifest)
+    original_manifest = json.loads(manifest.read_text())
+    for bad in (
+        {
+            "parent_dcp": "parent",
+            "parent_portable_sha": "selected-parent-sha",
+            "parent_selected_weight_sha": "wrong",
+        },
+        {"parent_dcp": "parent"},
+    ):
+        launch.write_text(json.dumps(bad))
+        updated = dict(original_manifest, stage1_launch_sha256=_sha(launch))
+        manifest.write_text(json.dumps(updated))
+        with pytest.raises(ValueError, match="launch did not select"):
+            _load(p, data, init_checkpoint=ck, lineage_path=manifest, lineage_sha=_sha(manifest))
+    launch.write_text(json.dumps(launch_data))
+    manifest.write_text(json.dumps(original_manifest))
+    proof.write_text(
+        json.dumps({"checkpoint": str(ck), "weight_sha256": "wrong", "all_finite": True})
+    )
+    with pytest.raises(ValueError, match="export proof changed"):
+        _load(p, data, init_checkpoint=ck, lineage_path=manifest, lineage_sha=_sha(manifest))
+    proof.write_text(
+        json.dumps({"checkpoint": str(ck), "weight_sha256": "child", "all_finite": True})
+    )
     (ck / "extra").symlink_to(ck / "metadata.json")
     with pytest.raises(ValueError, match="symlinks"):
         _load(p, data, init_checkpoint=ck, lineage_path=manifest, lineage_sha=_sha(manifest))
