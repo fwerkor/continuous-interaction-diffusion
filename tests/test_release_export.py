@@ -11,6 +11,7 @@ def test_file_sha256_streams_content(tmp_path: Path) -> None:
     path.write_bytes(b"cid" * 100000)
     assert file_sha256(path) == hashlib.sha256(path.read_bytes()).hexdigest()
 
+
 def test_release_tokenizer_preserves_registered_or_native_mask(tmp_path):
     import pytest
     from tokenizers import Tokenizer, models
@@ -20,7 +21,8 @@ def test_release_tokenizer_preserves_registered_or_native_mask(tmp_path):
 
     tok = PreTrainedTokenizerFast(
         tokenizer_object=Tokenizer(models.WordLevel({"unknown": 0, "end": 1, "[MASK]": 2})),
-        unk_token="unknown", eos_token="end",
+        unk_token="unknown",
+        eos_token="end",
     )
     for mask in [2, 3]:
         if mask == 3:

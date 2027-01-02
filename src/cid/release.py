@@ -16,10 +16,8 @@ from safetensors.torch import save_file, save_model
 
 from cid.model.huggingface import CIDModel, build_unified_cid_config
 from cid.model.illada import ILLaDACIDConfig
-from cid.model.loading import load_cid_adapter_from_pretrained
-
+from cid.model.loading import load_cid_adapter_from_pretrained, load_cid_tokenizer
 from cid.release_portable import write_portable_modules
-from cid.model.loading import load_cid_tokenizer
 
 RELEASE_FILES = (
     "LICENSE",
@@ -27,7 +25,9 @@ RELEASE_FILES = (
 )
 
 
-def save_release_tokenizer(tokenizer: Any, output: Path, mask_token_id: int, eos_token_id: int) -> None:
+def save_release_tokenizer(
+    tokenizer: Any, output: Path, mask_token_id: int, eos_token_id: int
+) -> None:
     """Persist the exact inference vocabulary and registered MASK/EOS IDs."""
     if tokenizer.mask_token_id is None:
         mask = tokenizer.convert_ids_to_tokens(mask_token_id)
@@ -92,7 +92,9 @@ def export_stage_b_checkpoint(
     del adapter
 
     backbone_config = json.loads((base_model / "config.json").read_text(encoding="utf-8"))
-    backbone_config.update(vocab_size=vocab_size, mask_token_id=mask_token_id, eos_token_id=eos_token_id)
+    backbone_config.update(
+        vocab_size=vocab_size, mask_token_id=mask_token_id, eos_token_id=eos_token_id
+    )
     tokenizer = load_cid_tokenizer(str(base_model), local_files_only=True)
     semantic = torch.load(
         checkpoint / "semantic-embedding.pt", map_location="cpu", weights_only=False
@@ -194,7 +196,5 @@ def export_stage_b_checkpoint(
         "trainer_state": {"epoch": epoch},
         "inference_code_commit": source_commit(),
     }
-    (output / "cid_config.json").write_text(
-        json.dumps(release, indent=2) + "\n", encoding="utf-8"
-    )
+    (output / "cid_config.json").write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
     return release

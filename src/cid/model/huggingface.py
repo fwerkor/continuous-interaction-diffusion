@@ -30,7 +30,8 @@ class CIDConfig(PretrainedConfig):
         backbone_config: Mapping[str, Any] | None = None,
         adapter_config: Mapping[str, Any] | None = None,
         semantic_embedding: Mapping[str, Any] | None = None,
-        neural_contract_version: int = 6,        base_model: str | None = None,
+        neural_contract_version: int = 6,
+        base_model: str | None = None,
         release_name: str | None = None,
         **kwargs: Any,
     ) -> None:
@@ -57,9 +58,7 @@ class CIDConfig(PretrainedConfig):
             self.backbone_config
             and self.backbone_config.get("model_type") not in supported_backbones
         ):
-            raise ValueError(
-                "unified CID checkpoints support LFM2, Llama, and Qwen3 backbones"
-            )
+            raise ValueError("unified CID checkpoints support LFM2, Llama, and Qwen3 backbones")
         if self.semantic_embedding:
             required = {
                 "format_version",
@@ -84,6 +83,7 @@ class CIDModel(PreTrainedModel):
     config_class = CIDConfig
     base_model_prefix = "adapter"
     main_input_name = "batch"
+
     def __init__(self, config: CIDConfig) -> None:
         super().__init__(config)
         if not config.backbone_config:
@@ -275,9 +275,7 @@ def build_unified_cid_config(
         if backbone_values.get("mask_token_id") is None:
             raise ValueError("autoregressive CID backbone config must define mask_token_id")
     else:
-        raise ValueError(
-            f"unsupported unified CID backbone: {backbone_values.get('model_type')!r}"
-        )
+        raise ValueError(f"unsupported unified CID backbone: {backbone_values.get('model_type')!r}")
     backbone_values["use_cache"] = False
     backbone_values.pop("auto_map", None)
     backbone_values.pop("architectures", None)

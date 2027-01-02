@@ -191,6 +191,7 @@ def test_llada_moe_unified_round_trip_preserves_weights(tmp_path: Path) -> None:
     )
     model = CIDModel(config)
     assert model.cid_adapter.is_llada_moe
+    model.semantic_embedding_weight.zero_()
     model.save_pretrained(tmp_path, safe_serialization=True)
     restored = cid_huggingface.load_cid_model_from_pretrained(tmp_path)
     assert restored.cid_adapter.is_llada_moe
@@ -201,10 +202,8 @@ def test_llada_moe_unified_round_trip_preserves_weights(tmp_path: Path) -> None:
         ), key
 
 
-
 @pytest.mark.parametrize("family", ["lfm2", "llama", "llada"])
 def test_hf_release_cold_load_independent_of_checkout(tmp_path: Path, family: str) -> None:
-    import json
     import os
     import subprocess
     import sys
@@ -214,22 +213,45 @@ def test_hf_release_cold_load_independent_of_checkout(tmp_path: Path, family: st
     config = _tiny_cid_config()
     if family == "llama":
         config.backbone_config = transformers.LlamaConfig(
-            vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
-            num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=128,
-            eos_token_id=2, tie_word_embeddings=False,
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=128,
+            eos_token_id=2,
+            tie_word_embeddings=False,
         ).to_dict()
         config.backbone_config["mask_token_id"] = 63
     elif family == "llada":
         config.backbone_config = dict(
-            model_type="llada", hidden_size=32, dense_intermediate_size=48,
-            expert_intermediate_size=16, shared_expert_intermediate_size=None,
-            num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=4,
-            vocab_size=64, max_position_embeddings=128, rope_theta=50000,
-            partial_rotary_factor=1, num_experts=4, num_experts_per_tok=2,
-            moe_layer_freq=[1], norm_topk_prob=True, router_aux_loss_coef=0.01,
-            mask_token_id=63, eos_token_id=62, use_cache=False, tie_word_embeddings=False,
+            model_type="llada",
+            hidden_size=32,
+            dense_intermediate_size=48,
+            expert_intermediate_size=16,
+            shared_expert_intermediate_size=None,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            vocab_size=64,
+            max_position_embeddings=128,
+            rope_theta=50000,
+            partial_rotary_factor=1,
+            num_experts=4,
+            num_experts_per_tok=2,
+            moe_layer_freq=[1],
+            norm_topk_prob=True,
+            router_aux_loss_coef=0.01,
+            mask_token_id=63,
+            eos_token_id=62,
+            use_cache=False,
+            tie_word_embeddings=False,
         )
-    config.auto_map = {"AutoConfig": "configuration_cid.CIDConfig", "AutoModel": "modeling_cid.CIDModel"}
+    config.auto_map = {
+        "AutoConfig": "configuration_cid.CIDConfig",
+        "AutoModel": "modeling_cid.CIDModel",
+    }
     model = CIDModel(config).eval()
     model.semantic_embedding_weight.zero_()
     release = tmp_path / "release"
@@ -238,29 +260,51 @@ def test_hf_release_cold_load_independent_of_checkout(tmp_path: Path, family: st
     # Fixed input, independent of the class's source namespace.
     ids = torch.tensor([[1, 3, 5]])
     with torch.no_grad():
-        source = model.cid_adapter.backbone(input_ids=ids, attention_mask=torch.ones_like(ids)).logits[0,-1].float()
+        source = (
+            model.cid_adapter.backbone(input_ids=ids, attention_mask=torch.ones_like(ids))
+            .logits[0, -1]
+            .float()
+        )
     assert torch.isfinite(source).all()
     torch.save(source, tmp_path / "reference.pt")
-    env = {**os.environ, "HF_HOME": str(tmp_path / "hf"), "HF_HUB_OFFLINE":"1",
-           "TRANSFORMERS_OFFLINE":"1", "CUDA_VISIBLE_DEVICES":"", "OMP_NUM_THREADS":"1"}
+    env = {
+        **os.environ,
+        "HF_HOME": str(tmp_path / "hf"),
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "CUDA_VISIBLE_DEVICES": "",
+        "OMP_NUM_THREADS": "1",
+    }
     # A subprocess with a clean dynamic cache and no permissible ambient cid package.
     code = """
 import importlib.abc, pathlib, sys, torch
 class Guard(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path, target=None):
-        if fullname.split('.')[0] in ('cid', 'cid_model'): raise ImportError('ambient CID import: '+fullname)
+        if fullname.split('.')[0] in ('cid', 'cid_model'):
+            raise ImportError('ambient CID import: '+fullname)
 sys.meta_path.insert(0, Guard())
 from transformers import AutoConfig, AutoModel
-q=pathlib.Path(sys.argv[1]); c=AutoConfig.from_pretrained(q, trust_remote_code=True, local_files_only=True)
+q=pathlib.Path(sys.argv[1])
+opts=dict(trust_remote_code=True, local_files_only=True)
+c=AutoConfig.from_pretrained(q, **opts)
 m=AutoModel.from_pretrained(q, trust_remote_code=True, local_files_only=True).eval()
 assert c.model_type=='cid' and type(m).__module__.startswith('transformers_modules.')
 assert m.config.backbone_config['mask_token_id']==c.backbone_config['mask_token_id']
 if m.config.backbone_config['model_type']=='llada':
-    assert m.cid_adapter.backbone.lm_head.weight.data_ptr()!=m.cid_adapter.backbone.get_input_embeddings().weight.data_ptr()
+    bb=m.cid_adapter.backbone
+    assert bb.lm_head.weight.data_ptr()!=bb.get_input_embeddings().weight.data_ptr()
 ids=torch.tensor([[1,3,5]])
-with torch.no_grad(): y=m.cid_adapter.backbone(input_ids=ids,attention_mask=torch.ones_like(ids)).logits[0,-1].float()
-torch.testing.assert_close(y,torch.load(q.parent/'reference.pt',weights_only=True),rtol=1e-5,atol=1e-6)
+with torch.no_grad():
+    y=m.cid_adapter.backbone(input_ids=ids,attention_mask=torch.ones_like(ids)).logits[0,-1].float()
+ref=torch.load(q.parent/'reference.pt',weights_only=True)
+torch.testing.assert_close(y,ref,rtol=1e-5,atol=1e-6)
 """
-    proc = subprocess.run([sys.executable, "-I", "-c", code, str(release)], cwd=tmp_path,
-                          env=env, capture_output=True, text=True, timeout=90)
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", code, str(release)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
     assert proc.returncode == 0, proc.stderr
