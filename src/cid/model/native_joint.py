@@ -111,7 +111,11 @@ class NativeJointPath(nn.Module):
 
         def condition(values, routes):
             evidence = _routed_mean(observations, batch.percept_padding_mask, routes)
-            return values + self.evidence_gain[0] * facts + self.evidence_gain[1] * evidence
+            conditioned = values + self.evidence_gain[0] * facts + self.evidence_gain[1] * evidence
+            # FP32 gains are trainable, but even zero residuals must not promote
+            # a native BF16 seed: that changes the decoder residual arithmetic.
+            return (conditioned.to(values.dtype)
+                    if adapter.config.ordered_preserve_backbone_dtype else conditioned)
 
         prefix = condition(prefix, batch.percept_thought_mask)
         active = live.squeeze(-1).bool()
@@ -183,7 +187,12 @@ class NativeJointPath(nn.Module):
         else:
             encoded = hidden[:, :count * (width + 1)].reshape_as(packed)[rows, rank]
             t_hidden = proposal + query
-            t_hidden[rows, cells] = encoded[:, 0]
+            encoded_state = encoded[:, 0]
+            if adapter.config.ordered_preserve_backbone_dtype:
+                # Keep the FP32 slot proposals and assign native-dtype live
+                # state explicitly; indexed assignment does not autocast.
+                encoded_state = encoded_state.to(t_hidden.dtype)
+            t_hidden[rows, cells] = encoded_state
         y_hidden = hidden[:, -display_len:]
         logits = adapter.output_embeddings(y_hidden)
         if adapter.stage_c_display is not None:
