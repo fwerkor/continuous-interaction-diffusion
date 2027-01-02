@@ -837,6 +837,9 @@ revision lineage/dataset and verifies actual prior receipt and pending source la
 against existing causal targets. No runtime Thought is mapped to a teacher slot.
 It masks all Display CE and factual answer-span labels, without changing Display
 input, and never labels future evidence or final closure on positive pending cases.
-Its own loss weight, token budget, progress mode counts and separate distributed
+Continuing from a later accepted checkpoint also verifies its cold-export proof
+and the actual original launch parent hash (both historical field names are explicit,
+conflicting or absent values are rejected). Its own loss weight, token budget,
+progress mode counts and separate distributed
 bucket are explicit and bound into dataset/resume identity. It cannot replace
 ordinary full on-policy CID training or validation.

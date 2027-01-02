@@ -99,9 +99,22 @@ class NativeRevisionCourse:
                     raise ValueError("native revision continuation launch record changed")
                 launch = json.loads(launch_path.read_bytes())
                 parent = launch_path.parent / launch["parent_dcp"]
+                selected_hashes = [
+                    launch[key] for key in ("parent_portable_sha", "parent_selected_weight_sha")
+                    if key in launch
+                ]
                 if (parent.resolve() != Path(data["parent_dcp"]).resolve()
-                        or launch["parent_portable_sha"] != m["selected_weight_sha256"]):
-                    raise ValueError("native revision stage1 launch did not select this parent")
+                        or not selected_hashes
+                        or any(value != m["selected_weight_sha256"] for value in selected_hashes)):
+                    raise ValueError("native revision launch did not select this parent")
+                proof = Path(m["export_provenance_path"])
+                if self._file_sha(proof) != m["export_provenance_sha256"]:
+                    raise ValueError("native revision continuation export proof changed")
+                export = json.loads(proof.read_bytes())
+                if (Path(export["checkpoint"]).resolve() != ck.resolve()
+                        or export["weight_sha256"] != m["checkpoint_weight_sha256"]
+                        or export["all_finite"] is not True):
+                    raise ValueError("native revision continuation differs from its cold export")
             paths = tuple(ck.rglob("*"))
             if ck.is_symlink() or any(x.is_symlink() for x in paths):
                 raise ValueError("native revision continuation cannot contain symlinks")
