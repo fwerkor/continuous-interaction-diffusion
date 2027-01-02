@@ -170,3 +170,27 @@ def test_real_canonical_shard_recompute_preserves_order_and_step_estimate():
     assert stage_b_optimizer_steps_per_epoch(source, **args) == stage_b_optimizer_steps_per_epoch(
         first, **args
     )
+
+
+def test_prefix_partial_resume_is_checkpoint_bound(tmp_path):
+    from cid.model.native_curriculum_order import (
+        native_prefix_dataset_identity,
+        native_prefix_resume_state,
+        validate_native_prefix_resume,
+    )
+
+    settings = dict(replay_ratio=2, language_fraction=0.0, expected_order_sha=None,
+                    seed=7, no_shuffle=False)
+    identity = native_prefix_dataset_identity("base", **settings)
+    assert identity != native_prefix_dataset_identity("base", **dict(settings, seed=8))
+    assert identity != native_prefix_dataset_identity("base", **dict(settings, no_shuffle=True))
+    state = native_prefix_resume_state("a" * 64, 5)
+    assert list(tmp_path.iterdir()) == []
+    validate_native_prefix_resume("a" * 64, 5, state)
+    validate_native_prefix_resume("a" * 64, 0, None)
+    for order, offset, saved in [
+        ("b" * 64, 5, state), ("a" * 64, 6, state),
+        ("a" * 64, 5, None), ("a" * 64, 5, {}),
+    ]:
+        with pytest.raises(ValueError, match="checkpoint order or local-window offset"):
+            validate_native_prefix_resume(order, offset, saved)

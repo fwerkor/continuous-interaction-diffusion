@@ -2619,6 +2619,8 @@ def test_stage_b_fsdp_runs_full_parameter_optimizer_step_on_cpu(tmp_path) -> Non
             trainer,
             checkpoint,
             dataset_sha256="dataset-v1",
+            epoch_progress={"epoch": 1, "native_aux_prefix_order_sha256": "a" * 64,
+                            "native_aux_prefix_windows_seen": 2},
         )
         metadata = json.loads((checkpoint / "metadata.json").read_text(encoding="utf-8"))
         assert metadata["format_version"] == 6
@@ -2678,7 +2680,7 @@ def test_stage_b_fsdp_runs_full_parameter_optimizer_step_on_cpu(tmp_path) -> Non
                 checkpoint,
                 expected_dataset_sha256="different-dataset",
             )
-        load_stage_b_checkpoint(
+        restored_metadata = load_stage_b_checkpoint(
             restored_fsdp,
             restored_optimizer,
             restored_trainer,
@@ -2686,6 +2688,14 @@ def test_stage_b_fsdp_runs_full_parameter_optimizer_step_on_cpu(tmp_path) -> Non
             expected_dataset_sha256="dataset-v1",
         )
 
+        from cid.model.native_curriculum_order import validate_native_prefix_resume
+
+        # Checkpoint metadata alone suffices: no epoch manifest exists in a new output directory.
+        validate_native_prefix_resume("a" * 64, 2, restored_metadata["epoch_progress"])
+        with pytest.raises(ValueError, match="checkpoint order or local-window offset"):
+            validate_native_prefix_resume("b" * 64, 2, restored_metadata["epoch_progress"])
+        with pytest.raises(ValueError, match="checkpoint order or local-window offset"):
+            validate_native_prefix_resume("a" * 64, 1, restored_metadata["epoch_progress"])
         assert restored_trainer.state == trainer.state
         assert torch.equal(
             saved_weight,

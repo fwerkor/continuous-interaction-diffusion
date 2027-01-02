@@ -3317,15 +3317,19 @@ def _train_stage_b(args: argparse.Namespace) -> None:
             raise ValueError("native auxiliary replay prefix ratio cannot be negative")
         if prefix_replay_ratio:
             if (native_revision_course is None or args.backbone_protocol != "lfm-native"
-                    or world_size != 1 or args.micro_batch_size != 1):
+                    or world_size != 1 or args.micro_batch_size != 1 or single_npu_stage_b):
                 raise ValueError(
-                    "native auxiliary prefix requires LFM revision course, world size 1, micro 1"
+                    "native auxiliary prefix requires LFM revision course, CUDA/CPU DCP, "
+                    "world size 1, micro 1"
                 )
-            combined_dataset_sha256 = hashlib.sha256(
-                (f"{combined_dataset_sha256}:native-aux-prefix-v1:"
-                 f"{prefix_replay_ratio}:{mix_fraction if mix_data else 0.0}:"
-                 f"{prefix_expected_sha}").encode()
-            ).hexdigest()
+            from cid.model.native_curriculum_order import native_prefix_dataset_identity
+
+            combined_dataset_sha256 = native_prefix_dataset_identity(
+                combined_dataset_sha256, replay_ratio=prefix_replay_ratio,
+                language_fraction=mix_fraction if mix_data else 0.0,
+                expected_order_sha=prefix_expected_sha, seed=args.seed,
+                no_shuffle=args.no_shuffle,
+            )
         validate_neural_training_contract(
             dataset_manifest,
             max_argument_slots=adapter_config.max_argument_slots,
@@ -3740,7 +3744,11 @@ def _train_stage_b(args: argparse.Namespace) -> None:
             if prefix_replay_ratio:
                 if epoch_base_consumed:
                     raise ValueError("native prefix does not support elastic bucket resume")
-                from cid.model.native_curriculum_order import order_native_aux_prefix
+                from cid.model.native_curriculum_order import (
+                    native_prefix_resume_state,
+                    order_native_aux_prefix,
+                    validate_native_prefix_resume,
+                )
 
                 display_modes = {
                     key: entry["mode"] for key, entry in native_revision_course.entries.items()
@@ -3768,6 +3776,10 @@ def _train_stage_b(args: argparse.Namespace) -> None:
                 order_sha = hashlib.sha256(
                     json.dumps(enc, separators=(",", ":")).encode()
                 ).hexdigest()
+                validate_native_prefix_resume(
+                    order_sha, trainer.state.rollout_windows_seen_in_epoch,
+                    resume_epoch_progress if epoch == first_epoch else None,
+                )
                 if epoch == 1 and prefix_expected_sha and order_sha != prefix_expected_sha:
                     raise ValueError("native auxiliary prefix differs from predeclared order SHA")
                 prefix_modes: dict[str, int] = {}
@@ -3789,7 +3801,8 @@ def _train_stage_b(args: argparse.Namespace) -> None:
                     "epoch": epoch, "dataset_sha256": combined_dataset_sha256,
                     "order_sha256": order_sha,
                     "predeclared_epoch1_order_sha256": prefix_expected_sha,
-                    "seed": args.seed, "replay_transitions_per_aux": prefix_replay_ratio,
+                    "seed": args.seed, "no_shuffle": args.no_shuffle,
+                    "replay_transitions_per_aux": prefix_replay_ratio,
                     "language_target_fraction": mix_fraction if mix_data else 0.0,
                     "windows_through_last_aux": last_aux + 1,
                     "transitions_through_last_aux": sum(len(w.source_steps) for w in prefix),
@@ -3952,6 +3965,13 @@ def _train_stage_b(args: argparse.Namespace) -> None:
                             "epoch": current_epoch,
                             "base_consumed_by_bucket": current_base_consumed,
                             "consumed_by_bucket": consumed_by_bucket,
+                            **(
+                                native_prefix_resume_state(
+                                    current_prefix_manifest["order_sha256"],
+                                    progress.rollout_windows_seen_in_epoch,
+                                )
+                                if current_prefix_manifest is not None else {}
+                            ),
                         },
                     )
                 previous = last_periodic_checkpoint

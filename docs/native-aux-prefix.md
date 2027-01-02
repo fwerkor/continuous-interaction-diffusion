@@ -6,7 +6,7 @@ been configured, use `train-full --native-aux-prefix-replay-transitions-per-aux 
 to enable a deterministic early prefix interleave. The default zero preserves
 the ordinary canonical epoch schedule and identity.
 
-The explicit mode requires single-rank LFM-native, microbatch 1, modern data-order
+The explicit mode requires single-rank CUDA/CPU DCP LFM-native (not NPU), microbatch 1, modern data-order
 v5, and same-world resume only. It reorders *existing* canonical windows exactly
 once per epoch: round robin across all validated auxiliary modes, at least the
 requested cumulative ordinary replay transitions per auxiliary exposure, selecting
@@ -22,10 +22,11 @@ per-epoch canonical-ordered window SHA, mode counts, nominal
 mass, seed and cumulative transitions are logged and saved to
 `native-aux-prefix-epoch-N.json`. Actual per-rank course counters remain the
 source of truth for labels observed during training. Same-world resume recomputes
-the order exactly before applying the saved local-window offset; an existing
-order manifest must match. Elastic/cross-world and shifted bucket cursors are
+the order exactly before applying the saved local-window offset; the exact order digest and cursor must match the DCP
+epoch-progress metadata even when resuming to a new output directory. An existing
+order manifest must also match. Elastic/cross-world and shifted bucket cursors are
 explicitly rejected because whole-group selection can change canonical per-bucket
-order. Input/sidecar hashes, objective weights and schedule version/ratio are
+order. Input/sidecar hashes, objective weights and schedule version/ratio, seed and shuffle setting are
 bound to the training dataset/resume identity. Validation uses the original
 fixed unmodified ordering and no auxiliary labels.
 

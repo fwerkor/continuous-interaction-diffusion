@@ -7,6 +7,8 @@ on same-world resume; never use it with an already shifted/padded canonical shar
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
@@ -142,3 +144,35 @@ def order_native_aux_prefix(
     if len(positions) != len(windows) or len(set(positions)) != len(windows):
         raise AssertionError("native auxiliary ordering must be a complete permutation")
     return tuple(windows[i] for i in positions)
+
+
+def native_prefix_dataset_identity(
+    base: str, *, replay_ratio: int, language_fraction: float,
+    expected_order_sha: str | None, seed: int, no_shuffle: bool,
+) -> str:
+    """Bind all explicit schedule options, independently of language mixing."""
+    payload = (
+        base, "native-aux-prefix-v1", replay_ratio, language_fraction.hex(),
+        expected_order_sha, seed, no_shuffle,
+    )
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
+
+
+def native_prefix_resume_state(order_sha: str, windows_seen: int) -> dict[str, str | int]:
+    """Store the canonical-order digest with the actual DCP partial cursor."""
+    return {
+        "native_aux_prefix_order_sha256": order_sha,
+        "native_aux_prefix_windows_seen": windows_seen,
+    }
+
+
+def validate_native_prefix_resume(
+    order_sha: str, windows_seen: int, epoch_progress: Mapping[str, object] | None,
+) -> None:
+    """Never apply a partial cursor without the exact order from the checkpoint."""
+    if windows_seen:
+        expected = native_prefix_resume_state(order_sha, windows_seen)
+        if epoch_progress is None or any(epoch_progress.get(k) != v for k, v in expected.items()):
+            raise ValueError(
+                "native auxiliary prefix checkpoint order or local-window offset differs"
+            )
