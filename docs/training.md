@@ -797,3 +797,34 @@ cell semantics, typed anchors/links, and runtime-visible needs.
 
 The schema deliberately records *when* evidence becomes available. Flattening events into the
 initial prompt destroys the central CID training signal.
+### Optional native revision-course exposures
+
+For a separately validated LFM-native Stage B curriculum, a frozen **training-split**
+rollout sidecar may be supplied with `train-full --native-revision-course PATH
+--native-revision-course-sha256 SHA`. This opt-in adds one one-transition auxiliary
+window per verified entry, without replacing ordinary trajectory windows or changing
+their rollout probability. The default auxiliary loss weight is 0.25; an explicit
+`--native-revision-course-weight` in (0,1] can be predeclared. Raw reference-token
+budget counts these additional exposures and language mixing uses nominal loss
+mass including their weights. Per-rank progress logs report course transition and
+supervised label-token counts. No validation-window augmentation is applied.
+
+The immutable sidecar must identify the exact training dataset, frozen parent,
+special token IDs, complete native reference IDs and actual observed work/version
+receipts. The selected DCP or a later checkpoint of the same lineage requires independently reviewed
+`--native-revision-course-lineage PATH --native-revision-course-lineage-sha256 SHA`
+containing the selected-parent identity, original cold export or launch provenance and hashes
+of the full continuation checkpoint file set. Its ancestry is an externally
+verified provenance claim, not inferred from DCP tensors alone. Dataset/resume
+identity includes the sidecar, lineage manifest and weight. Reject incomplete or
+mismatched references, unverified stable identity and out-of-canvas drafts.
+
+Native auxiliary views use only Display CE, not repeated control/Thought losses;
+ordinary full CID rollout objectives retain their original supervision. Auxiliary
+windows use separate padded/distributed microbatch buckets. Complete-reference CE: full mask explicitly
+resets Display noise/clock; masked spans, partial spans and visible corrections
+retain the sampled native noise; a verified stable answer only reconstructs its
+lexical boundary, never the correct body. Transport EOS and latent tail are not
+output labels. Real autonomous evaluation, including legitimate repetitions, answer
+correctness and termination, remains necessary; this objective does not itself
+promise a quality improvement.

@@ -86,6 +86,7 @@ from cid.model.materialize import (
 )
 from cid.model.native_engine import cuda_engine, native_engine
 from cid.model.native_reference import corrupt_native_reference
+from cid.model.native_revision_course import NativeRevisionCourse
 from cid.model.tensors import (
     CIDTensorBatch,
     CIDTensorOutput,
@@ -297,10 +298,13 @@ class CIDRolloutWindow:
     loss_weight: float = 1.0
     is_padding: bool = False
     is_language_sft: bool = False
+    native_revision_course: bool = False
 
     def __post_init__(self) -> None:
         if not self.source_steps:
             raise ValueError("rollout window requires at least one transition")
+        if self.native_revision_course and (len(self.source_steps) != 1 or self.is_language_sft):
+            raise ValueError("native revision course exposure must be a one-step CID window")
         if not math.isfinite(self.loss_weight) or self.loss_weight <= 0.0:
             raise ValueError("rollout window loss_weight must be finite and positive")
         if any(
@@ -1227,6 +1231,9 @@ class CIDTrainer:
                             generator=self.generator,
                             rollout_state=None,
                             rollout_denoising_steps=self.config.rollout_denoising_steps,
+                            **({"native_revision_course_sample": not window.is_padding,
+                                "native_revision_course_padding": window.is_padding}
+                               if window.native_revision_course else {}),
                         )
                     )
                 segment_stop = len(samples)
@@ -1306,8 +1313,9 @@ class CIDTrainer:
         if len(loss_weights) != 1:
             raise ValueError("rollout micro-batch windows must have the same loss_weight")
         loss_weight = next(iter(loss_weights))
-        if len({window.is_language_sft for window in windows}) != 1:
-            raise ValueError("CID and language_sft require separate microbatches")
+        if len({(window.is_language_sft, window.native_revision_course)
+                for window in windows}) != 1:
+            raise ValueError("CID, language_sft, and native revision require separate microbatches")
 
         rollout_states: list[CIDRolloutState | None] = [None] * len(windows)
         failed_rollout_rows = [False] * len(windows)
@@ -1359,6 +1367,9 @@ class CIDTrainer:
                             generator=self.generator,
                             rollout_state=(rollout_states[index] if use_rollout else None),
                             rollout_denoising_steps=self.config.rollout_denoising_steps,
+                            **({"native_revision_course_sample": sample_mask[index],
+                                "native_revision_course_padding": not sample_mask[index]}
+                               if window.native_revision_course else {}),
                         )
                     except CIDRolloutRecoveryError:
                         if not use_rollout or not sample_mask[index]:
@@ -2556,9 +2567,10 @@ class CIDTrainer:
         if preserve_order:
             microbatches: list[tuple[CIDRolloutWindow, ...]] = []
             current: list[CIDRolloutWindow] = []
-            current_key: tuple[int, float, bool] | None = None
+            current_key: tuple[int, float, bool, bool] | None = None
             for window in windows:
-                key = (len(window.source_steps), window.loss_weight, window.is_language_sft)
+                key = (len(window.source_steps), window.loss_weight, window.is_language_sft,
+                   window.native_revision_course)
                 if current and (key != current_key or len(current) >= self.config.micro_batch_size):
                     microbatches.append(tuple(current))
                     current = []
@@ -2568,9 +2580,10 @@ class CIDTrainer:
                 microbatches.append(tuple(current))
             return microbatches
 
-        buckets: dict[tuple[int, float, bool], list[CIDRolloutWindow]] = {}
+        buckets: dict[tuple[int, float, bool, bool], list[CIDRolloutWindow]] = {}
         for window in windows:
-            key = (len(window.source_steps), window.loss_weight, window.is_language_sft)
+            key = (len(window.source_steps), window.loss_weight, window.is_language_sft,
+                   window.native_revision_course)
             buckets.setdefault(key, []).append(window)
         microbatches = []
         for key in sorted(buckets):
@@ -3865,8 +3878,10 @@ class ILLaDATrajectoryTensorizer:
         display_canvas_tokens: int | None = None,
         display_canvas_slack_max: int = 1,
         display_canvas_slack_limit: int = 256,
+        native_revision_course: NativeRevisionCourse | None = None,
     ) -> None:
         self.adapter = adapter
+        self.native_revision_course = native_revision_course
         self.tokenizer = tokenizer
         self.text_encoder = text_encoder or ILLaDATextEncoder(adapter, tokenizer)
         if self.text_encoder.d_model != adapter.d_model:
@@ -3944,7 +3959,16 @@ class ILLaDATrajectoryTensorizer:
         generator: torch.Generator | None = None,
         rollout_state: CIDRolloutState | None = None,
         rollout_denoising_steps: int = 8,
+        native_revision_course_sample: bool = False,
+        native_revision_course_padding: bool = False,
     ) -> CIDTrainingStep:
+        if (native_revision_course_sample or native_revision_course_padding) and (
+            native_revision_course_sample and native_revision_course_padding
+            or self.adapter.config.backbone_protocol != "lfm-native"
+            or self.native_revision_course is None or rollout_state is not None
+            or not self.adapter.training or not torch.is_grad_enabled()
+        ):
+            raise ValueError("native revision course is training-only and requires LFM")
         if not 0.0 <= timestep <= 1.0:
             raise ValueError("timestep must be in [0, 1]")
         if rollout_denoising_steps <= 0:
@@ -4456,6 +4480,24 @@ class ILLaDATrajectoryTensorizer:
                 else:
                     display_labels[:, :full_length] = native_full_ids
                     display_labels[display_input_ids.eq(display_labels)] = -100
+            if native_revision_course_sample:
+                if (native_full_ids is None or self.native_revision_course is None
+                        or rollout_state is not None or not self.adapter.training
+                        or not torch.is_grad_enabled()):
+                    raise ValueError("invalid native revision course training context")
+                course_view = self.native_revision_course.render(
+                    example, source_step, supervision_step,
+                    native_full_ids, display_input_ids,
+                    mask_id=self.adapter.mask_token_id, eos_id=self.eos_token_id,
+                    vocab_size=self.adapter.vocab_size,
+                )
+                if course_view is None:
+                    raise ValueError("native revision course exposure has no supervised target")
+                display_input_ids, display_labels, course_mode = course_view
+                if course_mode == "full":
+                    # Explicit reset to runtime fully unresolved Display.
+                    display_noise.fill_(1.0)
+                    diffusion_step, next_diffusion_step = 0, 1
             # Partial unknown drafts do not establish a full answer target.
             # Their tool/thought supervision remains active until the
             # evidence needed for a complete Display is available.
@@ -4668,7 +4710,7 @@ class ILLaDATrajectoryTensorizer:
                 batch.display_ids = contrast.token_ids
                 batch.display_noise = contrast.noise.to(dtype=dtype)
                 targets.display_ids = contrast.labels
-        if language_only:
+        if language_only or native_revision_course_sample or native_revision_course_padding:
             targets.display_only_mask = torch.ones(1, device=device, dtype=torch.bool)
             targets.display_answer_ids = None
             targets.display_answer_position_mask = None
@@ -6913,6 +6955,8 @@ def shard_transitions(
 
 def _stage_b_rollout_bucket_key(window: CIDRolloutWindow) -> str:
     key = f"{len(window.source_steps)}:{float(window.loss_weight).hex()}"
+    if window.native_revision_course:
+        return key + ":native_revision_course"
     return key + (":language_sft" if window.is_language_sft else "")
 
 
@@ -6992,18 +7036,23 @@ def shard_rollout_windows(
         raise ValueError("micro_batch_size must be positive")
     if balanced_bucket_order and not portable_bucket_order:
         raise ValueError("balanced bucket order requires portable bucket order")
+    if any(window.native_revision_course for window in windows) and (
+        legacy_resume_padding or not zero_gradient_padding
+    ):
+        raise ValueError("native revision course requires zero-gradient padding")
     if not windows:
         return ()
     local_microbatches: list[tuple[CIDRolloutWindow, ...]] = []
     portable_bucket_microbatches: list[list[tuple[CIDRolloutWindow, ...]]] = []
     resume_repair_microbatches: list[tuple[CIDRolloutWindow, ...]] = []
-    buckets: dict[tuple[int, float, bool], list[CIDRolloutWindow]] = {}
+    buckets: dict[tuple[int, float, bool, bool], list[CIDRolloutWindow]] = {}
     for window in windows:
-        key = (len(window.source_steps), window.loss_weight, window.is_language_sft)
+        key = (len(window.source_steps), window.loss_weight, window.is_language_sft,
+                   window.native_revision_course)
         buckets.setdefault(key, []).append(window)
     indexed_keys = list(enumerate(sorted(buckets)))
     for bucket_index, key in indexed_keys:
-        length, loss_weight, _language_only = key
+        length, loss_weight, _language_only, _native_revision = key
         bucket = buckets[key]
         if shuffle:
             random.Random(seed + epoch * 1009 + length * 100_003 + bucket_index).shuffle(bucket)
@@ -7313,9 +7362,10 @@ def stage_b_optimizer_steps_per_epoch(
     ) -> tuple[tuple[CIDRolloutWindow, ...], ...]:
         batches: list[tuple[CIDRolloutWindow, ...]] = []
         current: list[CIDRolloutWindow] = []
-        current_key: tuple[int, float, bool] | None = None
+        current_key: tuple[int, float, bool, bool] | None = None
         for window in local_windows:
-            key = (len(window.source_steps), window.loss_weight, window.is_language_sft)
+            key = (len(window.source_steps), window.loss_weight, window.is_language_sft,
+                   window.native_revision_course)
             if current and (key != current_key or len(current) >= micro_batch_size):
                 batches.append(tuple(current))
                 current = []
