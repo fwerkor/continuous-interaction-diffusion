@@ -123,3 +123,9 @@ correct literal number or an intentional refrain can repeat. These are
 diagnostics, not a replacement for grading task correctness, English meaning,
 or evidence-driven revisions. Paired comparisons require identical example
 IDs and report changes per case without embedding prompts or answers.
+
+Matching example IDs alone does not establish a controlled comparison: also pin the
+checkpoint (when testing decoding), tokenizer, seed, runtime settings, step and
+time budgets, and device/dtype. Observation coverage inherits the benchmark
+convention of 1.0 for no-tool cases; report required-tool coverage on its own
+cohort when interpreting retrieval performance. MASK and EOS must be distinct.

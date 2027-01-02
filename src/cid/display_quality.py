@@ -17,6 +17,8 @@ def _repetition(grams):
 
 def measure(row, *, mask_id=None, eos_id=None):
     """Use original token IDs, respecting unresolved cells; never retokenize final text."""
+    if mask_id is not None and mask_id == eos_id:
+        raise ValueError("MASK and EOS must have distinct token IDs")
     s = row["final_text"]
     evaluation = row.get("evaluation", {})
     ids = row.get("final_display_ids")

@@ -35,6 +35,11 @@ def test_repetition_lives_within_case_and_empty_does_not_win():
     assert not measure(row("number", "000000", [3] * 6))["symbol_only"]
 
 
+def test_reject_equal_mask_and_eos_even_when_there_are_no_holes():
+    with pytest.raises(ValueError, match="distinct token IDs"):
+        measure(row("x", "ok", [2, 3]), mask_id=2, eos_id=2)
+
+
 def test_paired_cohort_and_duplicate_guards():
     r = row("a", "x", [3])
     with pytest.raises(ValueError, match="duplicate"):
