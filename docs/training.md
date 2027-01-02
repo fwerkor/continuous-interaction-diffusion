@@ -828,3 +828,14 @@ lexical boundary, never the correct body. Transport EOS and latent tail are not
 output labels. Real autonomous evaluation, including legitimate repetitions, answer
 correctness and termination, remains necessary; this objective does not itself
 promise a quality improvement.
+
+A separate optional `--native-need-route-index PATH --native-need-route-index-sha256
+SHA --native-need-route-weight WEIGHT` adds independently audited, teacher-state
+one-transition control/Thought exposures. The index is tied to the exact selected
+revision lineage/dataset and verifies actual prior receipt and pending source labels
+against existing causal targets. No runtime Thought is mapped to a teacher slot.
+It masks all Display CE and factual answer-span labels, without changing Display
+input, and never labels future evidence or final closure on positive pending cases.
+Its own loss weight, token budget, progress mode counts and separate distributed
+bucket are explicit and bound into dataset/resume identity. It cannot replace
+ordinary full on-policy CID training or validation.

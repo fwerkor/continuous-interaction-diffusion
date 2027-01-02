@@ -3287,6 +3287,23 @@ def _train_stage_b(args: argparse.Namespace) -> None:
                 (f"{combined_dataset_sha256}:{native_revision_course.sha256}:"
                  f"{native_revision_course.lineage_sha256}:{native_revision_course.weight}").encode()
             ).hexdigest()
+        native_need_route_index = None
+        if args.native_need_route_index:
+            if native_revision_course is None or not args.native_need_route_index_sha256:
+                raise ValueError("native Need route index requires its verified revision lineage")
+            from cid.model.native_need_route import NativeNeedRouteIndex
+
+            native_need_route_index = NativeNeedRouteIndex(
+                args.native_need_route_index, expected_sha=args.native_need_route_index_sha256,
+                training_sha=dataset_manifest.sha256, revision_course=native_revision_course,
+                weight=args.native_need_route_weight,
+            )
+            combined_dataset_sha256 = hashlib.sha256(
+                (f"{combined_dataset_sha256}:{native_need_route_index.sha256}:"
+                 f"{native_need_route_index.weight}").encode()
+            ).hexdigest()
+        elif args.native_need_route_index_sha256 or args.native_need_route_weight != 0.25:
+            raise ValueError("native Need route options require --native-need-route-index")
         validate_neural_training_contract(
             dataset_manifest,
             max_argument_slots=adapter_config.max_argument_slots,
@@ -3316,6 +3333,12 @@ def _train_stage_b(args: argparse.Namespace) -> None:
                     f"weight={native_revision_course.weight}",
                     flush=True,
                 )
+        if native_need_route_index is not None:
+            need_windows = native_need_route_index.exposure_windows(examples)
+            windows = (*windows, *need_windows)
+            if rank == 0:
+                print(f"native Need route windows={len(need_windows)} "
+                      f"weight={native_need_route_index.weight}", flush=True)
         language_plan = None
         if mix_data:
             tokenizer = load_cid_tokenizer(args.model)
@@ -3521,6 +3544,7 @@ def _train_stage_b(args: argparse.Namespace) -> None:
             display_canvas_slack_max=args.display_canvas_slack_max,
             display_canvas_slack_limit=args.display_canvas_slack_limit,
             native_revision_course=native_revision_course,
+            native_need_route_index=native_need_route_index,
         )
         trainer = CIDTrainer(
             adapter,
@@ -3765,6 +3789,11 @@ def _train_stage_b(args: argparse.Namespace) -> None:
                     record["native_revision_course_label_tokens"] = dict(
                         native_revision_course.label_counts
                     )
+                if native_need_route_index is not None:
+                    record["native_need_route_sha256"] = native_need_route_index.sha256
+                    record["native_need_route_weight"] = native_need_route_index.weight
+                    record["native_need_route_transitions"] = dict(native_need_route_index.counts)
+                    record["native_need_route_labels"] = dict(native_need_route_index.source_labels)
                 with metrics_path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(record, sort_keys=True) + "\n")
                 if rank == 0:
@@ -5008,6 +5037,9 @@ def main() -> None:
     train_full.add_argument("--native-revision-course-lineage")
     train_full.add_argument("--native-revision-course-lineage-sha256")
     train_full.add_argument("--native-revision-course-weight", type=float, default=0.25)
+    train_full.add_argument("--native-need-route-index")
+    train_full.add_argument("--native-need-route-index-sha256")
+    train_full.add_argument("--native-need-route-weight", type=float, default=0.25)
     train_full.add_argument(
         "--language-sft-data",
         help="v1.2 Display-only language JSONL mixed into Stage A/B rollout windows",
