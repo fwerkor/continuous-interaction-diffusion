@@ -8,6 +8,7 @@ import time
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from tokenize import TokenError
 from typing import Any
@@ -179,7 +180,7 @@ class SnapshotReplaySource(_StepScheduledReplaySource):
             if due:
                 event = due[-1]
                 return Observation(
-                    value=event.value,
+                    value=deepcopy(event.value),
                     version=event.version,
                     provenance=event.provenance or f"replay:{self.descriptor.name}",
                     observed_at=time.monotonic(),
@@ -208,17 +209,18 @@ def _scheduled_replay_source(
     if (mode == "scheduled-events" or descriptor.streamable
             or not descriptor.dynamic or not descriptor.versioned):
         return ScheduledReplaySource(descriptor, events)
-    # Missing or reused version labels cannot support a reliable change probe.
-    # Keep read-only snapshot semantics rather than silently missing a value.
-    versions_by_key: dict[str, set[str | None]] = defaultdict(set)
-    valid_versions = bool(events) and descriptor.versioned
+    # The protocol capability is declared, never inferred differently from a
+    # trajectory's future labels. Reject incompatible datasets as configuration
+    # errors rather than varying pre-arrival behavior for otherwise equal prefixes.
+    versions_by_key: dict[str, dict[str, Any]] = defaultdict(dict)
     for event in events:
         versions = versions_by_key[canonical_work_key(event.source, event.arguments)]
-        if event.version is None or event.version in versions:
-            valid_versions = False
-        versions.add(event.version)
-    cls = VersionedSnapshotReplaySource if valid_versions else SnapshotReplaySource
-    return cls(descriptor, events)
+        if event.version is None:
+            raise ValueError("snapshot replay requires explicit version labels")
+        if event.version in versions and versions[event.version] != event.value:
+            raise ValueError("snapshot replay version reused for different values")
+        versions[event.version] = event.value
+    return VersionedSnapshotReplaySource(descriptor, events)
 
 
 _WORKSPACE_TOKEN = re.compile(r"[\w]+", re.UNICODE)

@@ -95,11 +95,14 @@ contract should be used with actual source implementations.
 
 For a separate deployment-realism diagnostic, use `benchmark --replay-source-mode snapshot`.
 The default `scheduled-events` and historical acceptance protocol are unchanged. Only
-non-streamable scheduled sources with explicit dynamic and versioned descriptors switch to read-only current-value services. A read
-waits until the first observation for its exact argument key becomes due, then returns
-the latest due value on **every** read (including after the last event). Versioned
-snapshots with suitable version labels expose the existing version probe interface;
-missing/reused labels use snapshot reads directly. Unknown argument keys still have
+non-streamable scheduled sources with explicit dynamic and versioned descriptors switch to
+read-only current-value services. A read waits until the first observation for its exact argument key becomes due, then returns
+the latest due value on **every** read (including after the last event). Snapshots always expose
+the existing version probe interface. For this mode,
+version labels must be provided, and a version cannot identify different values
+for one canonical argument key. Incompatible schedules raise a configuration error
+instead of choosing a different protocol from future labels; duplicate observations
+of the same value/version are legal. Unknown argument keys still have
 no available observation and obey the runtime deadline. Streamable descriptors retain
 the historical consuming-read behavior, as do static or unversioned descriptors; this flag
 is not a realistic stream simulator.

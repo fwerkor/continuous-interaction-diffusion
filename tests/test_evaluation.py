@@ -567,34 +567,59 @@ async def test_snapshot_mode_read_is_idempotent_and_never_sees_future_events():
     await asyncio.gather(blocked, missing, return_exceptions=True)
 
 
-async def test_snapshot_mode_keeps_stream_consumption_and_ambiguous_versions_unprobed():
-    from cid.runtime.sources import RuntimeSnapshotSource, VersionAwareSource
+async def test_snapshot_mode_keeps_stream_consumption():
+    from cid.runtime.sources import VersionAwareSource
 
-    for streamable, version, expected_snapshot in [(True, "v1", False), (False, None, True)]:
+    example = TrajectoryExample(
+        example_id="stream", prompt="Counter", target_display="2",
+        source_descriptors=({"name": "counter", "description": "counter",
+                             "dynamic": True, "versioned": True, "streamable": True},),
+        events=(ExternalEvent("counter", 1, 2, version="v1"),
+                ExternalEvent("counter", 2, 4, version="v2")),
+    )
+    source = build_replay_registry(example, replay_source_mode="snapshot").get("counter")
+    assert not isinstance(source, VersionAwareSource)
+    source.on_runtime_step(2)
+    assert (await source.read({})).value == 1
+    again = asyncio.create_task(source.read({}))
+    await asyncio.sleep(0)
+    assert not again.done()
+    source.on_runtime_step(4)
+    assert (await asyncio.wait_for(again, 1)).value == 2
+
+
+async def test_snapshot_version_contract_is_explicit_not_future_conditioned():
+    import pytest
+
+    from cid.runtime.sources import VersionAwareSource
+
+    for future_version, future_value, valid in [
+        ("v2", {"n": 2}, True), ("v1", {"n": 1}, True),
+        (None, {"n": 2}, False), ("v1", {"n": 2}, False),
+    ]:
         example = TrajectoryExample(
-            example_id="stream-or-unversioned", prompt="Counter", target_display="2",
+            example_id="version-contract", prompt="Counter", target_display="2",
             source_descriptors=({"name": "counter", "description": "counter",
-                                 "dynamic": True, "versioned": True,
-                                 "streamable": streamable},),
-            events=(ExternalEvent("counter", 1, 2, version=version),
-                    ExternalEvent("counter", 2, 4, version=version)),
+                                 "dynamic": True, "versioned": True},),
+            events=(ExternalEvent("counter", {"n": 1}, 2, version="v1"),
+                    ExternalEvent("counter", future_value, 4, version=future_version)),
         )
+        # The historical registry remains usable even for an incompatible snapshot schedule.
+        build_replay_registry(example)
+        if not valid:
+            with pytest.raises(ValueError, match="snapshot replay"):
+                build_replay_registry(example, replay_source_mode="snapshot")
+            continue
         source = build_replay_registry(example, replay_source_mode="snapshot").get("counter")
-        assert not isinstance(source, VersionAwareSource)
-        assert isinstance(source, RuntimeSnapshotSource) is (not expected_snapshot)
+        assert isinstance(source, VersionAwareSource)
         source.on_runtime_step(2)
-        assert (await source.read({})).value == 1
-        again = asyncio.create_task(source.read({}))
-        await asyncio.sleep(0)
-        assert again.done() is expected_snapshot
-        if expected_snapshot:
-            assert (await again).value == 1
-            again = None
+        observed = await source.read({})
+        assert observed.value == {"n": 1} and await source.version({}) == "v1"
+        observed.value["n"] = 999
+        assert (await source.read({})).value == {"n": 1}
         source.on_runtime_step(4)
-        if again is not None:
-            assert (await asyncio.wait_for(again, 1)).value == 2
-        else:
-            assert (await source.read({})).value == 2
+        assert await source.version({}) == future_version
+        assert (await source.read({})).value == future_value
 
 
 async def test_snapshot_mode_runs_version_checks_and_preserves_both_receipts():
