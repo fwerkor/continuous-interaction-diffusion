@@ -129,6 +129,30 @@ class CIDModel(PreTrainedModel):
         if config.neural_contract_version < 5:
             self.adapter.external_fusion.percept_residual = False
 
+        source_dtype = getattr(config, "stage_a_backbone_dtype", None)
+        if source_dtype:
+            native_buffers = {}
+            for key, dtype in getattr(config, "stage_a_nonpersistent_buffer_dtypes", {}).items():
+                owner, _, name = key.rpartition(".")
+                module = self.adapter.backbone.get_submodule(owner)
+                if name not in module._non_persistent_buffers_set:
+                    raise ValueError(f"not a derived backbone buffer: {key}")
+                value = module.get_buffer(name)
+                native_buffers[key] = (module, name, value.to(dtype=_torch_dtype(dtype)))
+            self.adapter.backbone.to(dtype=_torch_dtype(source_dtype))
+            for module, name, value in native_buffers.values():
+                setattr(module, name, value)
+            self.adapter.set_cid_modules_dtype(torch.float32)
+        residual = getattr(config, "stage_c_display", None)
+        if residual:
+            from cid.model.display_residual import attach_display_adapter
+
+            if residual.get("format") != "cid-stage-c-display-v1":
+                raise ValueError("unknown Stage C residual format")
+            attach_display_adapter(
+                self.adapter, rank=int(residual["rank"]), alpha=float(residual["alpha"])
+            )
+
         semantic = config.semantic_embedding
         expected_shape = (self.adapter.vocab_size, self.adapter.d_model)
         declared_shape = (int(semantic["vocab_size"]), int(semantic["d_model"]))
