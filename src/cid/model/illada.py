@@ -668,10 +668,13 @@ class ILLaDACIDConfig:
         if self.thought_tokens < 0 or self.thought_tokens == 1:
             raise ValueError("thought_tokens must be zero or at least two including EOS")
         if self.thought_tokens and (
-            self.backbone_protocol != "lfm-native" or self.interaction_architecture != "joint"
+            self.backbone_protocol not in {"lfm-native", "cid-ordered"}
+            or self.interaction_architecture != "joint"
         ):
-            raise ValueError("ordered Thought requires joint lfm-native")
-        if self.backbone_protocol not in {"cid", "cid-answer", "lfm-native"}:
+            raise ValueError("ordered Thought requires joint lfm-native or cid-ordered")
+        if self.backbone_protocol == "cid-ordered" and not self.thought_tokens:
+            raise ValueError("cid-ordered requires at least two Thought tokens")
+        if self.backbone_protocol not in {"cid", "cid-answer", "lfm-native", "cid-ordered"}:
             raise ValueError("unsupported CID backbone protocol")
         if self.max_thought_slots <= 0 or self.max_display_tokens <= 0:
             raise ValueError("thought and display capacities must be positive")
@@ -705,14 +708,17 @@ class ILLaDACIDConfig:
             object.__setattr__(
                 self, "display_initialization",
                 "preallocated"
-                if self.backbone_protocol == "lfm-native"
+                if self.backbone_protocol in {"lfm-native", "cid-ordered"}
                 or self.interaction_architecture == "identity-preserving"
                 else "legacy",
             )
         if self.display_initialization not in {"legacy", "window", "preallocated"}:
             raise ValueError("display_initialization must be legacy, window or preallocated")
-        if self.backbone_protocol == "lfm-native" and self.display_initialization != "preallocated":
-            raise ValueError("lfm-native protocol requires preallocated Display")
+        if (
+            self.backbone_protocol in {"lfm-native", "cid-ordered"}
+            and self.display_initialization != "preallocated"
+        ):
+            raise ValueError("ordered joint protocol requires preallocated Display")
         if self.identity_initial_mask_tokens <= 0:
             raise ValueError("identity_initial_mask_tokens must be positive")
         if not 0.0 <= self.identity_allocation_threshold <= 1.0:
@@ -803,7 +809,7 @@ class ILLaDACIDAdapter(nn.Module):
             raise ValueError("backbone hidden size must be divisible by its attention head count")
 
         self.native_joint = None
-        if self.config.backbone_protocol == "lfm-native" and (
+        if self.config.backbone_protocol in {"lfm-native", "cid-ordered"} and (
             self.config.interaction_architecture == "joint"
         ):
             self.native_joint = NativeJointPath(self.config, self.d_model)
@@ -1144,6 +1150,68 @@ class ILLaDACIDAdapter(nn.Module):
             display_ids.eq(self.eos_token_id), self.mask_token_id, display_ids
         )
 
+    def forward_backbone(
+        self,
+        seed_hidden: torch.Tensor,
+        attention_mask: torch.Tensor,
+        position_ids: torch.Tensor,
+        *,
+        sample_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run the native diffusion/converted-AR decoder with CID masks and router loss."""
+        decoder_kwargs: dict[str, object] = {
+            "inputs_embeds": seed_hidden,
+            "attention_mask": attention_mask,
+            "position_ids": position_ids,
+            "return_dict": True,
+        }
+        if self._router_aux_loss_enabled:
+            decoder_kwargs["output_router_logits"] = True
+        for attention in self._llada_moe_attention_modules:
+            attention._cid_key_padding_mask = attention_mask
+        if self._router_aux_loss_enabled:
+            self._captured_router_logits.clear()
+            self._capture_router_logits = True
+        try:
+            if self.backbone_family in AR_CID_MODEL_TYPES:
+                hidden = bidirectional_ar_hidden_states(
+                    self.hidden_backbone(),
+                    inputs_embeds=seed_hidden,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                )
+                decoder_output = None
+            else:
+                decoder_output = self.hidden_backbone()(
+                    **decoder_kwargs,
+                )
+                hidden = decoder_output.last_hidden_state
+        finally:
+            self._capture_router_logits = False
+        if self._router_aux_loss_enabled:
+            router_attention_mask = attention_mask
+            if sample_mask is not None:
+                if sample_mask.shape != (attention_mask.shape[0],):
+                    raise ValueError("CID sample mask must have shape [batch]")
+                router_attention_mask = attention_mask * sample_mask[:, None].to(
+                    device=attention_mask.device,
+                    dtype=attention_mask.dtype,
+                )
+            router_logits = (
+                tuple(self._captured_router_logits)
+                if self._captured_router_logits
+                else getattr(decoder_output, "router_logits", None)
+            )
+            raw_router_loss = _moe_load_balancing_loss(
+                router_logits,
+                num_experts=int(self.backbone.config.num_experts),
+                top_k=int(self.backbone.config.num_experts_per_tok),
+                attention_mask=router_attention_mask,
+            )
+            if raw_router_loss is not None:
+                return hidden, raw_router_loss * self.router_aux_loss_coef
+        return hidden, None
+
     def forward(self, batch: CIDTensorBatch) -> CIDTensorOutput:
         if self.native_joint is not None:
             return self.native_joint(self, batch)
@@ -1217,35 +1285,9 @@ class ILLaDACIDAdapter(nn.Module):
             prompt_keys=prompt_keys,
             display_keys=display_keys,
         )
-        decoder_kwargs: dict[str, object] = {
-            "inputs_embeds": seed_hidden,
-            "attention_mask": attention_mask,
-            "position_ids": position_ids,
-            "return_dict": True,
-        }
-        if self._router_aux_loss_enabled:
-            decoder_kwargs["output_router_logits"] = True
-        for attention in self._llada_moe_attention_modules:
-            attention._cid_key_padding_mask = attention_mask
-        if self._router_aux_loss_enabled:
-            self._captured_router_logits.clear()
-            self._capture_router_logits = True
-        try:
-            if self.backbone_family in AR_CID_MODEL_TYPES:
-                hidden = bidirectional_ar_hidden_states(
-                    self.hidden_backbone(),
-                    inputs_embeds=seed_hidden,
-                    attention_mask=attention_mask,
-                    position_ids=position_ids,
-                )
-                decoder_output = None
-            else:
-                decoder_output = self.hidden_backbone()(
-                    **decoder_kwargs,
-                )
-                hidden = decoder_output.last_hidden_state
-        finally:
-            self._capture_router_logits = False
+        hidden, auxiliary_loss = self.forward_backbone(
+            seed_hidden, attention_mask, position_ids, sample_mask=batch.sample_mask,
+        )
 
         thought_weight = neural_occupancy
         prompt_weight = prompt_keys.to(dtype=thought_weight.dtype).unsqueeze(-1)
@@ -1280,28 +1322,7 @@ class ILLaDACIDAdapter(nn.Module):
             source_memory=source_memory,
             source_padding_mask=batch.source_padding_mask,
         )
-        if self._router_aux_loss_enabled:
-            router_attention_mask = attention_mask
-            if batch.sample_mask is not None:
-                if batch.sample_mask.shape != (attention_mask.shape[0],):
-                    raise ValueError("CID sample mask must have shape [batch]")
-                router_attention_mask = attention_mask * batch.sample_mask[:, None].to(
-                    device=attention_mask.device,
-                    dtype=attention_mask.dtype,
-                )
-            router_logits = (
-                tuple(self._captured_router_logits)
-                if self._captured_router_logits
-                else getattr(decoder_output, "router_logits", None)
-            )
-            raw_router_loss = _moe_load_balancing_loss(
-                router_logits,
-                num_experts=int(self.backbone.config.num_experts),
-                top_k=int(self.backbone.config.num_experts_per_tok),
-                attention_mask=router_attention_mask,
-            )
-            if raw_router_loss is not None:
-                output.auxiliary_loss = raw_router_loss * self.router_aux_loss_coef
+        output.auxiliary_loss = auxiliary_loss
         return output
 
     def _percept_query_mask(

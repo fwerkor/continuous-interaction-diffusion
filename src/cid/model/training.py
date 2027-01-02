@@ -3573,8 +3573,9 @@ def load_cid_adapter_checkpoint(
     tokenizer: Any | None = None,
     expected_semantic_pooling: str | None = None,
     require_current_supervision: bool = False,
+    allow_ordered_warmstart: bool = False,
 ) -> CIDTrainerState:
-    """Load neural weights for inference, optionally enforcing training supervision."""
+    """Load neural weights, optionally warming a new ordered path from legacy heads."""
 
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     if checkpoint.get("format_version") not in CIDTrainer.SUPPORTED_CHECKPOINT_VERSIONS:
@@ -3606,8 +3607,46 @@ def load_cid_adapter_checkpoint(
     ):
         raise ValueError("checkpoint backbone geometry does not match this adapter")
     _validate_tokenizer_identity(checkpoint.get("tokenizer_identity"), tokenizer)
-    if not _adapter_config_matches(checkpoint["adapter_config"], adapter.config):
-        raise ValueError("checkpoint CID adapter configuration does not match this adapter")
+    saved_config = checkpoint["adapter_config"]
+    if not _adapter_config_matches(saved_config, adapter.config):
+        # This opt-in is for a new training run, never inference or an optimizer
+        # resume. Only identical output-head architecture and base identities
+        # carry over; the ordered path and optimizer must learn from scratch.
+        ordered_config = {
+            **saved_config,
+            "backbone_protocol": "cid-ordered",
+            "thought_tokens": adapter.config.thought_tokens,
+            "display_initialization": "preallocated",
+        }
+        if not (
+            allow_ordered_warmstart
+            and saved_config.get("backbone_protocol", "cid") == "cid"
+            and adapter.config.backbone_protocol == "cid-ordered"
+            and _adapter_config_matches(ordered_config, adapter.config)
+        ):
+            raise ValueError("checkpoint CID adapter configuration does not match this adapter")
+        source = checkpoint["model_state"]
+        heads = {
+            name: source[name]
+            for name, _ in adapter.named_parameters()
+            if name.startswith("output_heads.") and name in source
+        }
+        expected = {
+            name for name, parameter in adapter.named_parameters()
+            if name.startswith("output_heads.") and parameter.requires_grad
+        }
+        if expected != heads.keys():
+            raise ValueError("legacy checkpoint does not contain all compatible CID output heads")
+        load_cid_adapter_parameter_state(adapter, heads)
+        import warnings
+
+        warnings.warn(
+            "ordered warm start: loaded legacy CID output heads only; "
+            "ordered Thought/evidence path and optimizer retain fresh initialisation",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return CIDTrainerState()
 
     missing = load_cid_adapter_open_state(adapter, checkpoint["model_state"])
     if missing:
@@ -4380,6 +4419,14 @@ class ILLaDATrajectoryTensorizer:
                 display_input_ids, dtype=torch.bool
             )
             display_answer_position_mask[:, -1] = False
+
+        if (
+            self.adapter.config.backbone_protocol == "cid-ordered"
+            and DISPLAY_UNKNOWN_MARKER in target_display
+        ):
+            # Partial drafts are not a stop target. Teach EOS only from a
+            # known complete reply, not a transport boundary before evidence.
+            display_labels[display_labels == self.eos_token_id] = -100
 
         if target_display == DISPLAY_UNKNOWN_MARKER:
             # The trailing EOS in the transport encoding of a wholly unknown
