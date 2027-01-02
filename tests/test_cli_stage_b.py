@@ -293,3 +293,17 @@ def test_stage_b_single_process_cpu_initializes_local_gloo(monkeypatch) -> None:
             dist.destroy_process_group()
         if rendezvous_dir is not None:
             shutil.rmtree(rendezvous_dir, ignore_errors=True)
+
+
+def test_stage_b_cuda_single_rank_requires_explicit_compact_opt_in() -> None:
+    kwargs = dict(cuda_available=True, npu_available=False, local_rank=0,
+                  dtype="bf16", cpu_offload=False)
+    with pytest.raises(RuntimeError, match="at least three GPU ranks"):
+        cli._stage_b_execution_target("cuda", world_size=1, **kwargs)
+    assert cli._stage_b_execution_target(
+        "cuda", world_size=1, allow_single_cuda=True, **kwargs
+    ) == ("cuda", 0, "nccl")
+    with pytest.raises(RuntimeError, match="at least three GPU ranks"):
+        cli._stage_b_execution_target(
+            "cuda", world_size=2, allow_single_cuda=True, **kwargs
+        )

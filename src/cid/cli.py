@@ -2936,6 +2936,7 @@ def _stage_b_execution_target(
     local_rank: int,
     dtype: str,
     cpu_offload: bool,
+    allow_single_cuda: bool = False,
 ) -> tuple[str, int | None, str]:
     """Resolve Stage B compute device and distributed backend."""
     if requested_device not in {"auto", "cuda", "npu", "cpu"}:
@@ -2959,7 +2960,7 @@ def _stage_b_execution_target(
         raise RuntimeError("Stage B was asked to use an Ascend NPU, but NPU is unavailable")
 
     if device_type == "cuda":
-        if world_size < 3:
+        if world_size < 3 and not (world_size == 1 and allow_single_cuda):
             raise RuntimeError(
                 "Stage B CUDA full-parameter CID training requires at least three GPU ranks"
             )
@@ -3155,6 +3156,10 @@ def _train_stage_b(args: argparse.Namespace) -> None:
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    model_type = backbone_model_type(args.model)
+    allow_single_cuda = bool(getattr(args, "allow_single_compact_cuda", False))
+    if allow_single_cuda and model_type != "lfm2":
+        raise RuntimeError("--allow-single-compact-cuda is supported only for the compact LFM2 backbone")
     device_type, device_index, backend = _stage_b_execution_target(
         args.device,
         cuda_available=torch_device_available(torch, "cuda"),
@@ -3163,6 +3168,7 @@ def _train_stage_b(args: argparse.Namespace) -> None:
         local_rank=local_rank,
         dtype=args.dtype,
         cpu_offload=args.fsdp_cpu_offload,
+        allow_single_cuda=allow_single_cuda,
     )
 
     compute_dtype = torch.bfloat16
@@ -3173,12 +3179,15 @@ def _train_stage_b(args: argparse.Namespace) -> None:
     else:
         device = torch.device("cpu")
 
-    model_type = backbone_model_type(args.model)
     accelerator_memory_bytes = (
         int(torch.cuda.get_device_properties(device_index).total_memory)
         if device_type == "cuda" and device_index is not None
         else None
     )
+    if device_type == "cuda" and world_size == 1 and (
+        accelerator_memory_bytes is None or accelerator_memory_bytes < 20 * 1024**3
+    ):
+        raise RuntimeError("single-CUDA compact Stage B requires at least 20 GiB device memory")
     performance_profile = _resolve_stage_b_performance_profile(
         model_type=model_type,
         device_type=device_type,
@@ -4949,6 +4958,11 @@ def main() -> None:
         choices=("auto", "cuda", "npu", "cpu"),
         default="auto",
         help="Stage B compute device; auto prefers CUDA, then Ascend NPU, then CPU",
+    )
+    train_full.add_argument(
+        "--allow-single-compact-cuda",
+        action="store_true",
+        help="opt in to one CUDA rank for compact LFM2 only (at least 20 GiB GPU memory)",
     )
     train_full.add_argument("--resume")
     train_full.add_argument("--init-cid-checkpoint")
