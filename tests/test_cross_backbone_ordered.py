@@ -102,7 +102,8 @@ def test_converted_minicpm_native_forward_equivalence_with_padding():
         torch.testing.assert_close(hidden[1, :3], other[1, :3])
 
 
-def test_generic_ordered_legacy_heads_migration_is_explicit(tmp_path):
+@pytest.mark.parametrize("preserve_dtype", [False, True])
+def test_generic_ordered_legacy_heads_migration_is_explicit(tmp_path, preserve_dtype):
     from test_training import TinyTokenizer, make_adapter
 
     from cid.model.training import (
@@ -119,10 +120,15 @@ def test_generic_ordered_legacy_heads_migration_is_explicit(tmp_path):
     )
     path = tmp_path / "legacy.pt"
     trainer.save_checkpoint(path)
+    # A genuine historical checkpoint does not yet have this opt-in field.
+    raw = torch.load(path, map_location="cpu", weights_only=False)
+    raw["adapter_config"].pop("ordered_preserve_backbone_dtype")
+    torch.save(raw, path)
     new = ILLaDACIDAdapter(
         old.backbone, replace(
             old.config, backbone_protocol="cid-ordered",
             display_initialization="preallocated", thought_tokens=4,
+            ordered_preserve_backbone_dtype=preserve_dtype,
         ), freeze_backbone=True,
     )
     before = new.native_joint.positions.detach().clone()
@@ -362,3 +368,160 @@ def test_ordered_steady_pair_mask_requires_reachable_value_and_keeps_true_draft(
             patch.setattr(tensorizer, "_encode_display_text", special)
             assert contrast(batch, current) is None
     assert changed > 0 and unchanged > 0
+
+
+@pytest.mark.parametrize("family", ["illada", "llada-moe", "minicpm"])
+def test_ordered_native_dtype_opt_in_preserves_seed_and_routed_evidence(family, monkeypatch):
+    from cid.model import native_joint
+
+    torch.manual_seed(215)
+    if family == "illada":
+        backbone = TinyILLaDABackbone()
+    elif family == "llada-moe":
+        backbone = TinyLLaDAMoEBackbone()
+    else:
+        from test_diffusion_hf import CIDDiffusionForMaskedLM, tiny_config
+        backbone = CIDDiffusionForMaskedLM(tiny_config())
+    adapter = ILLaDACIDAdapter(
+        backbone.to(torch.bfloat16),
+        ordered_config(ordered_preserve_backbone_dtype=True),
+        freeze_backbone=True,
+    ).eval()
+    adapter.set_cid_modules_dtype(torch.float32)
+    assert adapter.native_joint.slot_queries.weight.dtype == torch.float32
+    batch = make_batch(batch_size=1, thought_slots=2, display_length=6)
+    for field in ("thought_semantic", "fact_memory", "percept_memory", "source_memory"):
+        setattr(batch, field, getattr(batch, field)[..., :adapter.d_model])
+    batch.prompt_ids = batch.prompt_ids.remainder(adapter.vocab_size)
+    batch.slot_occupancy.zero_()
+    batch.fact_memory.zero_()
+    batch.percept_memory.zero_()
+    batch.display_ids.fill_(adapter.mask_token_id)
+    batch.display_ids[:, -1] = adapter.eos_token_id
+    batch.thought_ids = torch.full((1, 2, 4), adapter.mask_token_id)
+    batch.percept_ids = torch.tensor([[[17, 18, -1], [27, -1, -1], [29, -1, -1]]])
+    batch.percept_thought_mask = torch.zeros(1, 2, 3, dtype=torch.bool)
+    batch.percept_display_mask = torch.zeros(1, 6, 3, dtype=torch.bool)
+    seed_dtypes = []
+    seed_values = []
+    original_packed = native_joint._packed_forward
+
+    def record_seed(adapter_, seed, valid, sample_mask):
+        seed_dtypes.append(seed.dtype)
+        seed_values.append(seed.detach().clone())
+        return original_packed(adapter_, seed, valid, sample_mask)
+
+    monkeypatch.setattr(native_joint, "_packed_forward", record_seed)
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        ids = torch.cat((batch.prompt_ids, batch.display_ids), dim=1)
+        keys = torch.ones_like(ids, dtype=torch.bool)
+        positions = torch.arange(ids.size(1)).unsqueeze(0)
+        hidden, _ = adapter.forward_backbone(adapter.input_embeddings(ids), keys, positions)
+        expected = adapter.output_embeddings(hidden[:, -6:])
+        output = adapter(batch)
+        assert seed_dtypes[-1] == torch.bfloat16
+        torch.testing.assert_close(output.display_logits, expected, rtol=0, atol=0)
+        # Historical behavior is explicit and remains the default.
+        adapter.config = replace(adapter.config, ordered_preserve_backbone_dtype=False)
+        adapter(batch)
+        assert seed_dtypes[-1] == torch.float32
+        adapter.config = replace(adapter.config, ordered_preserve_backbone_dtype=True)
+        # A live ordered cell exercises indexed assignment and real literal
+        # routing in BF16; slot proposal parameters remain FP32.
+        batch.slot_occupancy[:, 0] = 1
+        batch.percept_thought_mask[:, 0, 0] = True
+        batch.percept_display_mask[:, :, 0] = True
+        original = adapter(batch)
+        original_seed = seed_values[-1]
+        changed = batch.percept_ids.clone()
+        changed[0, 0, 1] = 19
+        alternate = adapter(replace(batch, percept_ids=changed))
+        assert not torch.equal(original_seed, seed_values[-1])
+        # The tiny MoE fixture is deliberately a tokenwise projection, not
+        # cross-token attention; it can verify literal input and retained
+        # Thought tokens, but cannot make another position read a literal.
+        if family != "llada-moe":
+            assert not torch.equal(original.display_logits, alternate.display_logits)
+        assert not torch.equal(original.thought_ids, alternate.thought_ids)
+        assert torch.isfinite(original.thought_semantic).all()
+        assert seed_dtypes[-1] == torch.bfloat16
+        off = replace(
+            batch, percept_thought_mask=torch.zeros_like(batch.percept_thought_mask),
+            percept_display_mask=torch.zeros_like(batch.percept_display_mask),
+        )
+        torch.testing.assert_close(
+            adapter(off).display_logits, adapter(replace(off, percept_ids=changed)).display_logits,
+            rtol=0, atol=0,
+        )
+
+    # The dtype cast is differentiable; a real nonzero semantic memory route
+    # must still update its FP32 gain under BF16 autocast.
+    adapter.train()
+    batch.percept_memory[:, 0].fill_(0.25)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        prediction = adapter(batch)
+        loss = prediction.display_logits.float().square().mean()
+    loss.backward()
+    assert adapter.native_joint.evidence_gain.grad is not None
+    assert torch.isfinite(adapter.native_joint.evidence_gain.grad).all()
+    assert adapter.native_joint.evidence_gain.grad[1].abs().sum() > 0
+
+
+def test_ordered_dtype_contract_is_backward_compatible_and_portable():
+    from dataclasses import asdict
+
+    from cid.model.huggingface import CIDConfig
+    from cid.model.training import _adapter_config_matches
+    previous = ordered_config(semantic_head_version=2)
+    legacy = asdict(previous)
+    legacy.pop("ordered_preserve_backbone_dtype")
+    assert _adapter_config_matches(legacy, previous)
+    assert not ILLaDACIDConfig(**legacy).ordered_preserve_backbone_dtype
+    opt_in = replace(previous, ordered_preserve_backbone_dtype=True)
+    assert not _adapter_config_matches(legacy, opt_in)
+    assert _adapter_config_matches(asdict(opt_in), opt_in)
+    for raw, expected in ((legacy, False), (asdict(opt_in), True)):
+        hf = CIDConfig(adapter_config=raw)
+        restored = CIDConfig.from_dict(hf.to_dict())
+        assert (
+            ILLaDACIDConfig(**restored.adapter_config).ordered_preserve_backbone_dtype is expected
+        )
+    with pytest.raises(ValueError, match="requires cid-ordered"):
+        ILLaDACIDConfig(ordered_preserve_backbone_dtype=True)
+
+
+def test_old_ordered_checkpoint_missing_dtype_field_keeps_exact_logits(tmp_path):
+    from test_training import TinyTokenizer
+
+    from cid.model.training import (
+        CIDTrainer,
+        CIDTrainerConfig,
+        ILLaDATrajectoryTensorizer,
+        load_cid_adapter_checkpoint,
+    )
+
+    torch.manual_seed(287)
+    old = ILLaDACIDAdapter(
+        TinyILLaDABackbone().to(torch.bfloat16), ordered_config(), freeze_backbone=True,
+    ).eval()
+    old.set_cid_modules_dtype(torch.float32)
+    batch = make_batch(batch_size=1, thought_slots=2, display_length=6)
+    batch.display_ids.fill_(old.mask_token_id)
+    batch.display_ids[:, -1] = old.eos_token_id
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        before = old(batch).display_logits
+    tokenizer = TinyTokenizer()
+    trainer = CIDTrainer(old, ILLaDATrajectoryTensorizer(old, tokenizer), CIDTrainerConfig())
+    path = tmp_path / "old-ordered.pt"
+    trainer.save_checkpoint(path)
+    raw = torch.load(path, map_location="cpu", weights_only=False)
+    raw["adapter_config"].pop("ordered_preserve_backbone_dtype")
+    torch.save(raw, path)
+    new = ILLaDACIDAdapter(
+        old.backbone, ILLaDACIDConfig(**raw["adapter_config"]), freeze_backbone=True,
+    ).eval()
+    new.set_cid_modules_dtype(torch.float32)
+    load_cid_adapter_checkpoint(new, path, tokenizer=tokenizer)
+    assert not new.config.ordered_preserve_backbone_dtype
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        torch.testing.assert_close(new(batch).display_logits, before, rtol=0, atol=0)

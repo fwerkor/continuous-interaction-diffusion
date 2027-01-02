@@ -663,6 +663,8 @@ class ILLaDACIDConfig:
     identity_max_allocations_per_step: int = DEFAULT_MAX_ALLOCATIONS_PER_STEP
 
     thought_tokens: int = 0  # Old checkpoints have summary-only cells.
+    # Explicitly opt in: historical ordered checkpoints used promoted FP32 seeds.
+    ordered_preserve_backbone_dtype: bool = False
 
     def __post_init__(self) -> None:
         if self.thought_tokens < 0 or self.thought_tokens == 1:
@@ -674,6 +676,8 @@ class ILLaDACIDConfig:
             raise ValueError("ordered Thought requires joint lfm-native or cid-ordered")
         if self.backbone_protocol == "cid-ordered" and not self.thought_tokens:
             raise ValueError("cid-ordered requires at least two Thought tokens")
+        if self.ordered_preserve_backbone_dtype and self.backbone_protocol != "cid-ordered":
+            raise ValueError("ordered backbone dtype preservation requires cid-ordered")
         if self.backbone_protocol not in {"cid", "cid-answer", "lfm-native", "cid-ordered"}:
             raise ValueError("unsupported CID backbone protocol")
         if self.max_thought_slots <= 0 or self.max_display_tokens <= 0:

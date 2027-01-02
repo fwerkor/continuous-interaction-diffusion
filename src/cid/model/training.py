@@ -136,7 +136,10 @@ def _clip_gradients_with_total_norm(
 
 
 def _adapter_config_matches(saved: dict[str, Any], config: Any) -> bool:
-    return {"backbone_protocol": "cid", "thought_tokens": 0, **saved} == asdict(config)
+    return {
+        "backbone_protocol": "cid", "thought_tokens": 0,
+        "ordered_preserve_backbone_dtype": False, **saved,
+    } == asdict(config)
 
 CID_NEURAL_CONTRACT_VERSION = 6
 # Bump independently of neural geometry when teacher labels/loss semantics change.
@@ -3690,6 +3693,7 @@ def load_cid_adapter_checkpoint(
             "backbone_protocol": "cid-ordered",
             "thought_tokens": adapter.config.thought_tokens,
             "display_initialization": "preallocated",
+            "ordered_preserve_backbone_dtype": adapter.config.ordered_preserve_backbone_dtype,
         }
         if not (
             allow_ordered_warmstart
