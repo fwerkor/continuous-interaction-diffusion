@@ -167,23 +167,6 @@ class CIDModel(PreTrainedModel):
     def forward(self, batch: CIDTensorBatch, **_: Any) -> CIDTensorOutput:
         return self.adapter(batch)
 
-    def save_pretrained(self, *args: Any, **kwargs: Any) -> None:
-        # LLaDA-MoE's independent LM head is not a tied duplicate. The stock
-        # transformers save path can remove it under shared-tensor deduplication.
-        if self.config.backbone_config.get("tie_word_embeddings") is False:
-            from safetensors.torch import save_file
-
-            save_directory = Path(args[0]) if args else Path(kwargs["save_directory"])
-            save_directory.mkdir(parents=True, exist_ok=True)
-            save_file(
-                self.state_dict(),
-                str(save_directory / "model.safetensors"),
-                metadata={"format": "pt"},
-            )
-            self.config.save_pretrained(save_directory)
-            return
-        return super().save_pretrained(*args, **kwargs)
-
     def semantic_snapshot_state(self) -> dict[str, Any]:
         semantic = self.config.semantic_embedding
         return {

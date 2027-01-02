@@ -192,10 +192,20 @@ def test_llada_moe_unified_round_trip_preserves_weights(tmp_path: Path) -> None:
     model = CIDModel(config)
     assert model.cid_adapter.is_llada_moe
     model.semantic_embedding_weight.zero_()
-    model.save_pretrained(tmp_path, safe_serialization=True)
+    # Respect an explicitly gathered/transformed state, including sharded HF serialization.
+    state = model.state_dict()
+    key = "adapter.backbone.lm_head.weight"
+    assert model.cid_adapter.backbone.lm_head.weight.data_ptr() != (
+        model.cid_adapter.backbone.get_input_embeddings().weight.data_ptr()
+    )
+    state[key] = torch.full_like(state[key], 0.125)
+    model.save_pretrained(
+        tmp_path, state_dict=state, safe_serialization=True, max_shard_size="24KB"
+    )
+    assert (tmp_path / "model.safetensors.index.json").is_file()
     restored = cid_huggingface.load_cid_model_from_pretrained(tmp_path)
     assert restored.cid_adapter.is_llada_moe
-    for key, value in model.state_dict().items():
+    for key, value in state.items():
         restored_value = restored.state_dict()[key]
         assert torch.equal(value, restored_value) or bool(
             (torch.isnan(value) & torch.isnan(restored_value)).all()
