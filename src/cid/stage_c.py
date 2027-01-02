@@ -19,47 +19,11 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from cid.model.display_residual import DisplayLowRankAdapter, attach_display_adapter
+
 STAGE_C_FORMAT = "cid-stage-c-display-v1"
 DEFAULT_DATASET = "nvidia/Nemotron-SFT-Instruction-Following-Chat-v4"
 DEFAULT_SPLITS = ("chat", "instruction_following_for_response_length_control")
-
-
-class DisplayLowRankAdapter(nn.Module):
-    """An output-only residual, not a modification to the tied LM head."""
-
-    def __init__(
-        self, hidden_size: int, vocab_size: int, rank: int = 32, alpha: float | None = None
-    ):
-        super().__init__()
-        if hidden_size <= 0 or vocab_size <= 0 or rank <= 0:
-            raise ValueError("Display LoRA dimensions must be positive")
-        self.hidden_size = int(hidden_size)
-        self.vocab_size = int(vocab_size)
-        self.rank = int(rank)
-        self.alpha = float(rank if alpha is None else alpha)
-        if not 0 < self.alpha < float("inf"):
-            raise ValueError("Display LoRA alpha must be finite and positive")
-        self.down = nn.Linear(hidden_size, rank, bias=False)
-        self.up = nn.Linear(rank, vocab_size, bias=False)
-        nn.init.normal_(self.down.weight, std=1.0 / (hidden_size**0.5))
-        nn.init.zeros_(self.up.weight)
-        self.enabled = True
-
-    def forward(self, hidden: Tensor) -> Tensor:
-        if not self.enabled:
-            return hidden.new_zeros((*hidden.shape[:-1], self.vocab_size))
-        # Train the small residual in fp32 even with a bf16 frozen backbone.
-        value = self.up(self.down(hidden.float())) * (self.alpha / self.rank)
-        return value.to(hidden.dtype)
-
-
-def attach_display_adapter(adapter: nn.Module, *, rank: int = 32, alpha: float | None = None):
-    if getattr(adapter, "stage_c_display", None) is not None:
-        raise ValueError("a Stage C Display adapter is already attached")
-    module = DisplayLowRankAdapter(adapter.d_model, adapter.vocab_size, rank, alpha)
-    module.to(device=adapter.input_embeddings.weight.device)
-    adapter.stage_c_display = module
-    return module
 
 
 def freeze_for_stage_c(adapter: nn.Module) -> DisplayLowRankAdapter:
@@ -272,20 +236,17 @@ def make_display_batch(
         clean[:, :count] = target
         clean[:, count] = eos_id
         denoising_steps = 8
-        index = int(
-            torch.randint(
-                0, denoising_steps, (), generator=generator, device=device
-            )
-        )
+        index = int(torch.randint(0, denoising_steps, (), generator=generator, device=device))
         timestep = torch.tensor(
-            [denoising_noise_level(index, denoising_steps)], device=device,
+            [denoising_noise_level(index, denoising_steps)],
+            device=device,
         )
         corruption = tensorizer.scheduler.corrupt_preallocated_display(
-            clean, timestep, generator=generator,
+            clean,
+            timestep,
+            generator=generator,
         )
-        ids, labels, display_noise = (
-            corruption.token_ids, corruption.labels, corruption.noise
-        )
+        ids, labels, display_noise = (corruption.token_ids, corruption.labels, corruption.noise)
     else:
         # Full-sequence denoising remains a control objective; the main objective
         # instead models inference states with a live EOS boundary.
@@ -363,12 +324,9 @@ def make_display_batch(
             ids = corrupted.token_ids
             labels = corrupted.labels
             display_noise = corrupted.noise
-    if (
-        (0 if adapter.identity_path is not None else adapter.config.max_thought_slots)
-        + int(tensorizer.text_encoder.tokenize(example.prompt, add_special_tokens=True).shape[1])
-        + size
-        > adapter.max_position_embeddings
-    ):
+    if (0 if adapter.identity_path is not None else adapter.config.max_thought_slots) + int(
+        tensorizer.text_encoder.tokenize(example.prompt, add_special_tokens=True).shape[1]
+    ) + size > adapter.max_position_embeddings:
         raise ValueError("Stage C prompt and Display exceed backbone context length")
     context = ModelContext(
         facts=FactSnapshot(0, {}),
@@ -545,6 +503,7 @@ def train_stage_c(args: Any) -> None:
         from itertools import islice
 
         from cid.language_sft import iter_language_sft
+
         selected = iter_language_sft(args.data)
         if args.max_examples is not None:
             selected = islice(selected, args.max_examples)
@@ -578,6 +537,7 @@ def train_stage_c(args: Any) -> None:
                     # thought supervision. The entire CID model is frozen; only
                     # the Display residual may receive gradients.
                     from cid.state import CognitiveField
+
                     thought = CognitiveField.empty(
                         adapter.config.max_thought_slots, adapter.d_model
                     )

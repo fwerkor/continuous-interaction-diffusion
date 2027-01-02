@@ -12,7 +12,7 @@ from typing import Any
 import torch
 import torch.distributed.checkpoint as dcp
 from safetensors import safe_open
-from safetensors.torch import save_file, save_model
+from safetensors.torch import save_file
 
 from cid.model.huggingface import CIDModel, build_unified_cid_config
 from cid.model.illada import ILLaDACIDConfig
@@ -37,6 +37,23 @@ def save_release_tokenizer(
     if tokenizer.mask_token_id != mask_token_id or tokenizer.eos_token_id != eos_token_id:
         raise ValueError("tokenizer mask/EOS differ from the trained CID contract")
     tokenizer.save_pretrained(output)
+
+
+def save_portable_weights(model: torch.nn.Module, path: Path) -> None:
+    """For tied heads keep the input-embedding key, as expected by HF lazy loading."""
+    state = model.state_dict()
+    adapter = model.adapter
+    input_module = adapter.input_embeddings
+    output_module = adapter.output_embeddings
+    metadata = {"format": "pt"}
+    if input_module.weight is output_module.weight and input_module is not output_module:
+        names = {id(module): name for name, module in model.named_modules()}
+        input_key = names[id(input_module)] + ".weight"
+        output_key = names[id(output_module)] + ".weight"
+        del state[output_key]
+        metadata[output_key] = input_key
+    # Unexpected aliases fail explicitly rather than silently dropping unrelated parameters.
+    save_file(state, str(path), metadata=metadata)
 
 
 def file_sha256(path: Path) -> str:
@@ -126,15 +143,7 @@ def export_stage_b_checkpoint(
     if output.exists():
         raise FileExistsError(f"release output already exists: {output}")
     output.mkdir(parents=True)
-    if backbone_config.get("model_type") == "llada" and not backbone_config.get(
-        "tie_word_embeddings", False
-    ):
-        # LLaDA-MoE has an independent LM head. save_model removes duplicate
-        # storage as if it were LFM's tied head, silently dropping lm_head.
-        save_file(model.state_dict(), str(output / "model.safetensors"), metadata={"format": "pt"})
-    else:
-        # LFM's tied lm_head.weight is stored only once.
-        save_model(model, str(output / "model.safetensors"), metadata={"format": "pt"})
+    save_portable_weights(model, output / "model.safetensors")
     config.save_pretrained(output)
     write_portable_modules(output)
     for name in RELEASE_FILES:
