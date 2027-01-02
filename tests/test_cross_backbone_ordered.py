@@ -247,7 +247,9 @@ def test_ordered_counterfactual_scheduler_hides_differences_including_eos():
 
 
 @pytest.mark.parametrize("backbone_factory", [TinyILLaDABackbone, TinyLLaDAMoEBackbone])
-def test_ordered_steady_pair_mask_requires_reachable_value_and_keeps_true_draft(backbone_factory):
+def test_ordered_steady_pair_mask_requires_reachable_value_and_keeps_true_draft(
+    backbone_factory, monkeypatch,
+):
     from test_stage_ab_language_mix import ToyTokenizer
 
     from cid.data import TrajectoryExample
@@ -316,15 +318,47 @@ def test_ordered_steady_pair_mask_requires_reachable_value_and_keeps_true_draft(
         # A genuine stable prior answer is the only surviving information if
         # no addressed percept or retained Thought value exists: preserve it.
         sample = pair[0]
-        sample.batch.thought_ids.fill_(adapter.mask_token_id)
-        sample.batch.percept_display_mask.zero_()
+        from cid.state import CellLifecycle
+
         target = torch.full_like(sample.batch.display_ids, adapter.mask_token_id)
         target[:, :len(targets[0])] = torch.tensor(targets[0])
         target[:, len(targets[0])] = adapter.eos_token_id
         current = tensorizer._teacher_runtime_transition(rows[0], 1).current
-        assert tensorizer._ordered_steady_counterfactual(
-            rows[0], 1, 2, rows[0].target_display, sample.batch, current, target,
-            torch.tensor([0.125]), generator=torch.Generator().manual_seed(seed),
-            denoising_steps=8,
-        ) is None
+        batch = replace(sample.batch, percept_display_mask=torch.zeros_like(
+            sample.batch.percept_display_mask,
+        ))
+        def contrast(b, c, target=target):
+            return tensorizer._ordered_steady_counterfactual(
+                rows[0], 1, 2, rows[0].target_display, b, c, target,
+                torch.tensor([0.125]), generator=torch.Generator().manual_seed(0),
+                denoising_steps=8,
+            )
+        assert contrast(batch, current) is not None
+        assert contrast(replace(batch, thought_ids=torch.full_like(
+            batch.thought_ids, adapter.mask_token_id,
+        )), current) is None
+        # A physically reserved retired cell is excluded by the real forward.
+        retired = tuple(replace(cell, lifecycle=CellLifecycle.RETIRED) for cell in current)
+        assert contrast(batch, retired) is None
+        assert contrast(replace(batch, slot_occupancy=torch.zeros_like(
+            batch.slot_occupancy,
+        )), current) is None
+        # Even a matching value after the first EOS is unreadable.
+        after_eos = batch.thought_ids.clone()
+        after_eos[:, :, 0] = adapter.eos_token_id
+        assert contrast(replace(batch, thought_ids=after_eos), current) is None
+        # A tokenization collision or special token in the alternative is not
+        # a usable contrast and must not crash the ordinary steady path.
+        encode = tensorizer._encode_display_text
+        alternative = rows[1].target_display
+        def collision(text, encode=encode, alternative=alternative):
+            return encode(rows[0].target_display) if text == alternative else encode(text)
+        with monkeypatch.context() as patch:
+            patch.setattr(tensorizer, "_encode_display_text", collision)
+            assert contrast(batch, current) is None
+        def special(text, encode=encode, alternative=alternative):
+            return torch.tensor([[adapter.mask_token_id]]) if text == alternative else encode(text)
+        with monkeypatch.context() as patch:
+            patch.setattr(tensorizer, "_encode_display_text", special)
+            assert contrast(batch, current) is None
     assert changed > 0 and unchanged > 0
