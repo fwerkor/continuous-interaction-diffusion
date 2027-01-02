@@ -221,3 +221,144 @@ def test_ordered_language_corruption_matches_noise_and_has_backbone_gradients():
     assert 0.45 < mixture.count(1.0) / len(mixture) < 0.55
     expected = [1.0 if x < 0.525 else 0.05 + 2.0 * (x - 0.525) for x in base]
     assert mixture == pytest.approx(expected)
+
+
+def test_ordered_counterfactual_scheduler_hides_differences_including_eos():
+    from cid.model.diffusion import CIDDiffusionScheduler
+
+    scheduler = CIDDiffusionScheduler(63, 2, display_initialization="preallocated")
+    one = torch.tensor([[11, 12, 2, 63, 63, 63]])
+    two = torch.tensor([[11, 17, 18, 2, 63, 63]])
+    samples = [
+        scheduler.corrupt_preallocated_counterfactual(
+            a, b, torch.tensor([0.125]), denoising_steps=8,
+            generator=torch.Generator().manual_seed(103),
+        )
+        for a, b in ((one, two), (two, one))
+    ]
+    assert torch.equal(samples[0].token_ids, samples[1].token_ids)
+    assert torch.equal(samples[0].noise, samples[1].noise)
+    assert torch.all(samples[0].token_ids[:, 1:4] == 63)
+    assert samples[0].token_ids[0, -1] == 2
+    assert samples[0].labels[0, 2] == 2
+    assert samples[1].labels[0, 3] == 2
+    assert samples[0].labels[0, 3] == -100
+    assert torch.all(samples[0].labels[:, 4:] == -100)
+
+
+@pytest.mark.parametrize("backbone_factory", [TinyILLaDABackbone, TinyLLaDAMoEBackbone])
+def test_ordered_steady_pair_mask_requires_reachable_value_and_keeps_true_draft(
+    backbone_factory, monkeypatch,
+):
+    from test_stage_ab_language_mix import ToyTokenizer
+
+    from cid.data import TrajectoryExample
+    from cid.model.losses import cid_loss
+    from cid.model.training import ILLaDATrajectoryTensorizer
+    from scripts.build_cid_dataset_v13 import pair_example
+
+    adapter = ILLaDACIDAdapter(
+        backbone_factory(),
+        ILLaDACIDConfig(
+            backbone_protocol="cid-ordered", thought_tokens=24,
+            max_thought_slots=4, max_display_tokens=32, display_canvas_tokens=16,
+        ),
+        freeze_backbone=False,
+    )
+    tokenizer = ToyTokenizer()
+    tokenizer.eos_token_id = adapter.eos_token_id
+    tensorizer = ILLaDATrajectoryTensorizer(adapter, tokenizer)
+    rows = []
+    for variant, value, other in ((0, 147, 284), (1, 284, 147)):
+        item = TrajectoryExample.from_dict(pair_example(0, 1, variant, value, other, "train"))
+        rows.append(replace(item, thought_targets=tuple(
+            replace(cell, semantic_text=f"Verified {value}.") if cell.step >= 1 else cell
+            for cell in item.thought_targets
+        )))
+    controls = [replace(row, metadata={
+        k: v for k, v in row.metadata.items() if k != "native_counterfactual_by_step"
+    }) for row in rows]
+    def tensorize(row, source, seed):
+        return tensorizer.tensorize(
+            row, source, timestep=0.125, generator=torch.Generator().manual_seed(seed),
+        )
+    # The bootstrap before arrival and actual differing prior draft are untouched.
+    for source in (-1, 0):
+        for row, control in zip(rows, controls, strict=True):
+            one, two = tensorize(row, source, 102), tensorize(control, source, 102)
+            assert torch.equal(one.batch.display_ids, two.batch.display_ids)
+            assert torch.equal(one.targets.display_ids, two.targets.display_ids)
+            assert torch.equal(one.batch.display_noise, two.batch.display_noise)
+    targets = [tokenizer.encode(row.target_display) for row in rows]
+    positions = [i for i, (a, b) in enumerate(zip(*targets, strict=True)) if a != b]
+    assert positions
+    changed = 0
+    unchanged = 0
+    for seed in range(16):
+        pair = [tensorize(row, 1, seed) for row in rows]
+        plain = [tensorize(row, 1, seed) for row in controls]
+        if all(torch.equal(one.batch.display_ids, two.batch.display_ids)
+               for one, two in zip(pair, plain, strict=True)):
+            unchanged += 1
+            continue
+        changed += 1
+        assert torch.equal(pair[0].batch.display_ids, pair[1].batch.display_ids)
+        assert torch.equal(pair[0].batch.display_noise, pair[1].batch.display_noise)
+        for i, sample in enumerate(pair):
+            assert torch.all(sample.batch.display_ids[0, positions] == adapter.mask_token_id)
+            assert sample.targets.display_ids[0, positions].tolist() == [
+                targets[i][p] for p in positions
+            ]
+        # Check training gradients on an actual tensorized contrast sample.
+        loss = cid_loss(adapter(pair[0].batch), pair[0].targets)
+        loss.total.backward()
+        assert any(p.grad is not None and p.grad.abs().sum() > 0
+                   for p in adapter.backbone.decoder.parameters())
+        adapter.zero_grad(set_to_none=True)
+        # A genuine stable prior answer is the only surviving information if
+        # no addressed percept or retained Thought value exists: preserve it.
+        sample = pair[0]
+        from cid.state import CellLifecycle
+
+        target = torch.full_like(sample.batch.display_ids, adapter.mask_token_id)
+        target[:, :len(targets[0])] = torch.tensor(targets[0])
+        target[:, len(targets[0])] = adapter.eos_token_id
+        current = tensorizer._teacher_runtime_transition(rows[0], 1).current
+        batch = replace(sample.batch, percept_display_mask=torch.zeros_like(
+            sample.batch.percept_display_mask,
+        ))
+        def contrast(b, c, target=target):
+            return tensorizer._ordered_steady_counterfactual(
+                rows[0], 1, 2, rows[0].target_display, b, c, target,
+                torch.tensor([0.125]), generator=torch.Generator().manual_seed(0),
+                denoising_steps=8,
+            )
+        assert contrast(batch, current) is not None
+        assert contrast(replace(batch, thought_ids=torch.full_like(
+            batch.thought_ids, adapter.mask_token_id,
+        )), current) is None
+        # A physically reserved retired cell is excluded by the real forward.
+        retired = tuple(replace(cell, lifecycle=CellLifecycle.RETIRED) for cell in current)
+        assert contrast(batch, retired) is None
+        assert contrast(replace(batch, slot_occupancy=torch.zeros_like(
+            batch.slot_occupancy,
+        )), current) is None
+        # Even a matching value after the first EOS is unreadable.
+        after_eos = batch.thought_ids.clone()
+        after_eos[:, :, 0] = adapter.eos_token_id
+        assert contrast(replace(batch, thought_ids=after_eos), current) is None
+        # A tokenization collision or special token in the alternative is not
+        # a usable contrast and must not crash the ordinary steady path.
+        encode = tensorizer._encode_display_text
+        alternative = rows[1].target_display
+        def collision(text, encode=encode, alternative=alternative):
+            return encode(rows[0].target_display) if text == alternative else encode(text)
+        with monkeypatch.context() as patch:
+            patch.setattr(tensorizer, "_encode_display_text", collision)
+            assert contrast(batch, current) is None
+        def special(text, encode=encode, alternative=alternative):
+            return torch.tensor([[adapter.mask_token_id]]) if text == alternative else encode(text)
+        with monkeypatch.context() as patch:
+            patch.setattr(tensorizer, "_encode_display_text", special)
+            assert contrast(batch, current) is None
+    assert changed > 0 and unchanged > 0
