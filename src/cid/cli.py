@@ -1518,6 +1518,7 @@ def _benchmark(args: argparse.Namespace) -> None:
                     materializer_config=materializer_config,
                     runtime_config=runtime_config,
                     seed=args.seed,
+                    replay_source_mode=args.replay_source_mode,
                 )
                 results.append(result)
                 if distributed:
@@ -1541,6 +1542,7 @@ def _benchmark(args: argparse.Namespace) -> None:
             with output.open("w", encoding="utf-8") as handle:
                 for example, result in zip(examples, results, strict=True):
                     record = result.to_dict()
+                    record["replay_source_mode"] = args.replay_source_mode
                     record["target_display"] = example.target_display
                     record["metadata"] = dict(example.metadata)
                     record["task_metrics"] = _benchmark_task_metrics(example, result.final_text)
@@ -1588,6 +1590,7 @@ def _benchmark(args: argparse.Namespace) -> None:
                 "seed": args.seed,
                 "seed_teacher_state": args.seed_teacher_state,
                 "benchmark_config": {
+                    "replay_source_mode": args.replay_source_mode,
                     "denoising_steps": args.denoising_steps,
                     "max_steps": args.max_steps,
                     "max_wall_time_s": args.max_wall_time_s,
@@ -4619,6 +4622,10 @@ def main() -> None:
     )
     runtime_defaults = RuntimeConfig()
     runtime_tuning = benchmark.add_argument_group("runtime tuning")
+    runtime_tuning.add_argument(
+        "--replay-source-mode", choices=("scheduled-events", "snapshot"),
+        default="scheduled-events", help="opt-in current-value deployment diagnostic"
+    )
     runtime_tuning.add_argument("--max-steps", type=int, default=runtime_defaults.max_steps)
     runtime_tuning.add_argument(
         "--max-wall-time-s", type=float, default=runtime_defaults.max_wall_time_s

@@ -524,3 +524,120 @@ async def test_live_symbolic_source_solves_training_style_equation() -> None:
     observation = await task
     assert observation.value == "-107"
     assert observation.provenance == "deterministic-symbolic-math"
+
+async def test_snapshot_mode_read_is_idempotent_and_never_sees_future_events():
+    from cid.runtime.sources import RuntimeSnapshotSource, VersionAwareSource
+
+    example = TrajectoryExample(
+        example_id="snapshot-replay", prompt="Counter", target_display="2",
+        source_descriptors=({"name": "counter", "description": "counter",
+                             "dynamic": True, "versioned": True, "cacheable": False},),
+        events=(ExternalEvent("counter", 1, 2, version="v1"),
+                ExternalEvent("counter", 2, 4, version="v2")),
+    )
+    old = build_replay_registry(example).get("counter")
+    new = build_replay_registry(example, replay_source_mode="snapshot").get("counter")
+    assert isinstance(new, VersionAwareSource) and isinstance(new, RuntimeSnapshotSource)
+    assert not isinstance(old, VersionAwareSource)
+    for source in (old, new):
+        source.on_runtime_step(1)
+        pending = asyncio.create_task(source.read({}))
+        await asyncio.sleep(0)
+        assert not pending.done()
+        source.on_runtime_step(2)
+        first = await asyncio.wait_for(pending, 1)
+        assert first.value == 1 and first.version == "v1"
+    old_next = asyncio.create_task(old.read({}))
+    await asyncio.sleep(0)
+    assert not old_next.done()
+    assert (await new.read({})).value == 1 and await new.version({}) == "v1"
+    new.on_runtime_step(4)
+    old.on_runtime_step(4)
+    assert (await old_next).value == 2
+    assert await new.version({}) == "v2"
+    assert new.next_runtime_step() is None and old.next_runtime_step() is None
+    for _ in range(3):
+        assert (await asyncio.wait_for(new.read({}), 1)).value == 2
+    blocked = asyncio.create_task(old.read({}))
+    missing = asyncio.create_task(new.read({"other": 1}))
+    await asyncio.sleep(0)
+    assert not blocked.done() and not missing.done()
+    for task in (blocked, missing):
+        task.cancel()
+    await asyncio.gather(blocked, missing, return_exceptions=True)
+
+
+async def test_snapshot_mode_keeps_stream_consumption_and_ambiguous_versions_unprobed():
+    from cid.runtime.sources import RuntimeSnapshotSource, VersionAwareSource
+
+    for streamable, version, expected_snapshot in [(True, "v1", False), (False, None, True)]:
+        example = TrajectoryExample(
+            example_id="stream-or-unversioned", prompt="Counter", target_display="2",
+            source_descriptors=({"name": "counter", "description": "counter",
+                                 "dynamic": True, "versioned": True,
+                                 "streamable": streamable},),
+            events=(ExternalEvent("counter", 1, 2, version=version),
+                    ExternalEvent("counter", 2, 4, version=version)),
+        )
+        source = build_replay_registry(example, replay_source_mode="snapshot").get("counter")
+        assert not isinstance(source, VersionAwareSource)
+        assert isinstance(source, RuntimeSnapshotSource) is (not expected_snapshot)
+        source.on_runtime_step(2)
+        assert (await source.read({})).value == 1
+        again = asyncio.create_task(source.read({}))
+        await asyncio.sleep(0)
+        assert again.done() is expected_snapshot
+        if expected_snapshot:
+            assert (await again).value == 1
+            again = None
+        source.on_runtime_step(4)
+        if again is not None:
+            assert (await asyncio.wait_for(again, 1)).value == 2
+        else:
+            assert (await source.read({})).value == 2
+
+
+async def test_snapshot_mode_runs_version_checks_and_preserves_both_receipts():
+    example = TrajectoryExample(
+        example_id="replay-dynamic-snapshot", prompt="Return the latest counter value.",
+        target_display="2",
+        source_descriptors=({"name": "counter", "description": "versioned counter",
+                             "arguments": ({"name": "key", "required": True},),
+                             "cacheable": False, "dynamic": True, "versioned": True},),
+        events=(ExternalEvent("counter", 1, 2, version="v1", arguments={"key": "value"}),
+                ExternalEvent("counter", 2, 4, version="v2", arguments={"key": "value"})),
+    )
+    field, cell_id = CognitiveField.empty(capacity=2, width=4).allocate()
+    result = await run_replay_case(
+        ReplayPolicy(cell_id), example, thought=field,
+        display=DisplayCanvas.masked(length=1, mask_token_id=-1),
+        expected_display_ids=(2,), runtime_config=RuntimeConfig(max_steps=12),
+        replay_source_mode="snapshot",
+    )
+    trace = result.runtime.trace.events
+    receipts = [e for e in trace if e.kind == "binding_observation_updated"]
+    assert [e.payload["version"] for e in receipts] == ["v1", "v2"]
+    assert [e.payload["runtime_step"] for e in receipts][0] >= 2
+    assert [e.payload["runtime_step"] for e in receipts][1] >= 4
+    assert any(e.kind == "version_check_finished" for e in trace)
+    assert result.evaluation.converged and result.evaluation.exact_display
+
+
+async def test_snapshot_flag_does_not_change_static_or_unversioned_sources():
+    for dynamic, versioned in [(False, False), (False, True), (True, False)]:
+        example = TrajectoryExample(
+            example_id="unchanged-source", prompt="value", target_display="1",
+            source_descriptors=({"name": "counter", "description": "counter",
+                                 "dynamic": dynamic, "versioned": versioned},),
+            events=(ExternalEvent("counter", 1, 0, version="v1"),),
+        )
+        old = build_replay_registry(example).get("counter")
+        opt = build_replay_registry(example, replay_source_mode="snapshot").get("counter")
+        assert type(opt) is type(old)
+        opt.on_runtime_step(0)
+        assert (await opt.read({})).value == 1
+        task = asyncio.create_task(opt.read({}))
+        await asyncio.sleep(0)
+        assert not task.done()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

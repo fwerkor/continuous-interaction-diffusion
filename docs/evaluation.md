@@ -92,6 +92,23 @@ latencies from `ScheduledReplaySource` describe replay/runtime behavior and must
 network or live-tool latency. For live-tool efficiency measurements, the same trace and metric
 contract should be used with actual source implementations.
 
+
+For a separate deployment-realism diagnostic, use `benchmark --replay-source-mode snapshot`.
+The default `scheduled-events` and historical acceptance protocol are unchanged. Only
+non-streamable scheduled sources with explicit dynamic and versioned descriptors switch to read-only current-value services. A read
+waits until the first observation for its exact argument key becomes due, then returns
+the latest due value on **every** read (including after the last event). Versioned
+snapshots with suitable version labels expose the existing version probe interface;
+missing/reused labels use snapshot reads directly. Unknown argument keys still have
+no available observation and obey the runtime deadline. Streamable descriptors retain
+the historical consuming-read behavior, as do static or unversioned descriptors; this flag
+is not a realistic stream simulator.
+A snapshot does not force delivery of a future event or make a premature answer correct.
+Report this alternative protocol separately, including version checks, redundant reads,
+receipt versions, correctness, and termination. Less wall-clock waiting can merely
+reflect removal of synthetic blocking or over-refresh costs, not model improvement.
+The mode is included in every benchmark record and its summary configuration.
+
 The replay runner constructs source descriptors and protected facts from the trajectory, executes
 the supplied `CIDPolicy`, then immediately evaluates the resulting runtime trace/final state with
 the metric contract above. Model-specific initialization still belongs outside the core: a neural
