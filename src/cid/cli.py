@@ -3306,6 +3306,26 @@ def _train_stage_b(args: argparse.Namespace) -> None:
             ).hexdigest()
         elif args.native_need_route_index_sha256 or args.native_need_route_weight != 0.25:
             raise ValueError("native Need route options require --native-need-route-index")
+        prefix_replay_ratio = args.native_aux_prefix_replay_transitions_per_aux
+        prefix_expected_sha = args.native_aux_prefix_expected_order_sha256
+        if prefix_expected_sha is not None and (
+            not prefix_replay_ratio or len(prefix_expected_sha) != 64
+            or any(c not in "0123456789abcdef" for c in prefix_expected_sha)
+        ):
+            raise ValueError("native prefix expected order SHA requires enabled prefix")
+        if prefix_replay_ratio < 0:
+            raise ValueError("native auxiliary replay prefix ratio cannot be negative")
+        if prefix_replay_ratio:
+            if (native_revision_course is None or args.backbone_protocol != "lfm-native"
+                    or world_size != 1 or args.micro_batch_size != 1):
+                raise ValueError(
+                    "native auxiliary prefix requires LFM revision course, world size 1, micro 1"
+                )
+            combined_dataset_sha256 = hashlib.sha256(
+                (f"{combined_dataset_sha256}:native-aux-prefix-v1:"
+                 f"{prefix_replay_ratio}:{mix_fraction if mix_data else 0.0}:"
+                 f"{prefix_expected_sha}").encode()
+            ).hexdigest()
         validate_neural_training_contract(
             dataset_manifest,
             max_argument_slots=adapter_config.max_argument_slots,
@@ -3605,6 +3625,10 @@ def _train_stage_b(args: argparse.Namespace) -> None:
             else world_size
         )
         world_size_changed = saved_world_size != world_size
+        if prefix_replay_ratio and (
+            world_size_changed or trainer.data_order_version < 5
+        ):
+            raise ValueError("native prefix resume requires original single rank v5 order")
         saved_partial_windows = (
             int(resume_rank0_state["trainer_state"].get("rollout_windows_seen_in_epoch", 0))
             if resume_rank0_state is not None
@@ -3712,6 +3736,77 @@ def _train_stage_b(args: argparse.Namespace) -> None:
                 portable_bucket_order=trainer.data_order_version >= 4,
                 balanced_bucket_order=trainer.data_order_version >= 5,
             )
+            prefix_manifest = None
+            if prefix_replay_ratio:
+                if epoch_base_consumed:
+                    raise ValueError("native prefix does not support elastic bucket resume")
+                from cid.model.native_curriculum_order import order_native_aux_prefix
+
+                display_modes = {
+                    key: entry["mode"] for key, entry in native_revision_course.entries.items()
+                }
+                need_modes = (
+                    {key: entry["mode"] for key, entry in native_need_route_index.entries.items()}
+                    if native_need_route_index is not None else {}
+                )
+                epoch_shard = order_native_aux_prefix(
+                    epoch_shard, display_modes=display_modes, need_modes=need_modes,
+                    replay_transitions_per_aux=prefix_replay_ratio,
+                    language_fraction=mix_fraction if mix_data else 0.0,
+                )
+                last_aux = max(
+                    (position for position, window in enumerate(epoch_shard)
+                     if window.native_revision_course or window.native_need_route),
+                    default=-1,
+                )
+                prefix = epoch_shard[:last_aux + 1]
+                enc = [
+                    (w.example.example_id, w.source_steps, float(w.loss_weight).hex(),
+                     w.is_language_sft, w.native_revision_course, w.native_need_route)
+                    for w in epoch_shard
+                ]
+                order_sha = hashlib.sha256(
+                    json.dumps(enc, separators=(",", ":")).encode()
+                ).hexdigest()
+                if epoch == 1 and prefix_expected_sha and order_sha != prefix_expected_sha:
+                    raise ValueError("native auxiliary prefix differs from predeclared order SHA")
+                prefix_modes: dict[str, int] = {}
+                prefix_mass = {"ordinary": 0.0, "display": 0.0, "need": 0.0, "language": 0.0}
+                for w in prefix:
+                    kind = (
+                        "display" if w.native_revision_course
+                        else "need" if w.native_need_route
+                        else "language" if w.is_language_sft else "ordinary"
+                    )
+                    prefix_mass[kind] += len(w.source_steps) * w.loss_weight
+                    if kind in {"display", "need"}:
+                        mode_map = display_modes if kind == "display" else need_modes
+                        mode = mode_map[(w.example.example_id, w.source_steps[0])]
+                        mode_key = f"{kind}:{mode}"
+                        prefix_modes[mode_key] = prefix_modes.get(mode_key, 0) + 1
+                prefix_manifest = {
+                    "format": "cid-native-aux-prefix-v1",
+                    "epoch": epoch, "dataset_sha256": combined_dataset_sha256,
+                    "order_sha256": order_sha,
+                    "predeclared_epoch1_order_sha256": prefix_expected_sha,
+                    "seed": args.seed, "replay_transitions_per_aux": prefix_replay_ratio,
+                    "language_target_fraction": mix_fraction if mix_data else 0.0,
+                    "windows_through_last_aux": last_aux + 1,
+                    "transitions_through_last_aux": sum(len(w.source_steps) for w in prefix),
+                    "prefix_mode_counts": prefix_modes, "prefix_nominal_mass": prefix_mass,
+                    "total_windows": len(epoch_shard),
+                    "resume_contract": "single-rank canonical order and exact local-window offset",
+                }
+                manifest_path = output_dir / f"native-aux-prefix-epoch-{epoch}.json"
+                if manifest_path.exists():
+                    if json.loads(manifest_path.read_text()) != prefix_manifest:
+                        raise ValueError("native auxiliary prefix epoch order differs on resume")
+                else:
+                    manifest_path.write_text(json.dumps(prefix_manifest, indent=2) + "\n")
+                print(
+                    "native_aux_prefix " + json.dumps(prefix_manifest, sort_keys=True),
+                    flush=True,
+                )
             total_local_windows = len(epoch_shard)
             resumed_windows = trainer.state.rollout_windows_seen_in_epoch
             if resumed_windows:
@@ -3746,6 +3841,7 @@ def _train_stage_b(args: argparse.Namespace) -> None:
                 current_epoch_shard=epoch_shard,
                 current_base_consumed=epoch_base_consumed,
                 current_epoch_windows=windows,
+                current_prefix_manifest=prefix_manifest,
             ) -> None:
                 nonlocal next_checkpoint_step, last_periodic_checkpoint
                 group_lrs = {
@@ -3779,6 +3875,11 @@ def _train_stage_b(args: argparse.Namespace) -> None:
                     "windows_total_in_epoch": current_total_windows,
                     "effective_batch": effective_batch,
                 }
+                if current_prefix_manifest is not None:
+                    record["native_aux_prefix_order_sha256"] = (
+                        current_prefix_manifest["order_sha256"]
+                    )
+                    record["native_aux_prefix_replay_ratio"] = prefix_replay_ratio
                 if native_revision_course is not None:
                     record["native_revision_course_sha256"] = native_revision_course.sha256
                     record["native_revision_course_weight"] = native_revision_course.weight
@@ -5049,6 +5150,14 @@ def main() -> None:
     train_full.add_argument("--native-need-route-index")
     train_full.add_argument("--native-need-route-index-sha256")
     train_full.add_argument("--native-need-route-weight", type=float, default=0.25)
+    train_full.add_argument(
+        "--native-aux-prefix-replay-transitions-per-aux", type=int, default=0,
+        help="opt-in deterministic early auxiliary interleave, single rank/microbatch only",
+    )
+    train_full.add_argument(
+        "--native-aux-prefix-expected-order-sha256",
+        help="optional predeclared exact full epoch-one ordering SHA256",
+    )
     train_full.add_argument(
         "--language-sft-data",
         help="v1.2 Display-only language JSONL mixed into Stage A/B rollout windows",
