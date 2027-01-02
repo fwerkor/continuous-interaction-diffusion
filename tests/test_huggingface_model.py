@@ -212,7 +212,7 @@ def test_llada_moe_unified_round_trip_preserves_weights(tmp_path: Path) -> None:
         ), key
 
 
-@pytest.mark.parametrize("family", ["lfm2", "llama", "llada"])
+@pytest.mark.parametrize("family", ["lfm2", "llama", "llada", "illada"])
 def test_hf_release_cold_load_independent_of_checkout(tmp_path: Path, family: str) -> None:
     import os
     import subprocess
@@ -234,6 +234,20 @@ def test_hf_release_cold_load_independent_of_checkout(tmp_path: Path, family: st
             tie_word_embeddings=False,
         ).to_dict()
         config.backbone_config["mask_token_id"] = 63
+    elif family == "illada":
+        config.backbone_config = dict(
+            model_type="illada",
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=64,
+            max_position_embeddings=128,
+            mask_token_id=5,
+            eos_token_id=2,
+            tie_word_embeddings=True,
+        )
     elif family == "llada":
         config.backbone_config = dict(
             model_type="llada",
@@ -303,6 +317,9 @@ assert m.config.backbone_config['mask_token_id']==c.backbone_config['mask_token_
 if m.config.backbone_config['model_type']=='llada':
     bb=m.cid_adapter.backbone
     assert bb.lm_head.weight.data_ptr()!=bb.get_input_embeddings().weight.data_ptr()
+if m.config.backbone_config['model_type']=='illada':
+    bb=m.cid_adapter.backbone
+    assert bb.get_output_embeddings().weight.data_ptr()==bb.get_input_embeddings().weight.data_ptr()
 ids=torch.tensor([[1,3,5]])
 with torch.no_grad():
     y=m.cid_adapter.backbone(input_ids=ids,attention_mask=torch.ones_like(ids)).logits[0,-1].float()
