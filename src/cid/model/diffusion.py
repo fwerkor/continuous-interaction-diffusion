@@ -144,6 +144,68 @@ class CIDDiffusionScheduler:
             replaced=torch.zeros_like(concealed),
         )
 
+    def corrupt_preallocated_counterfactual(
+        self,
+        target_ids: Tensor,
+        alternative_ids: Tensor,
+        timestep: Tensor,
+        *,
+        denoising_steps: int,
+        generator: torch.Generator | None = None,
+    ) -> DisplayCorruption:
+        """Conceal every distinguishing position in two verified complete replies.
+
+        Both branches share the same canvas, noise, and visible input for a
+        matched random draw. EOS is a distinguishing position when lengths
+        differ; the last canvas slot remains the shared provisional boundary.
+        Alternative tokens only select concealed locations, never input values.
+        """
+        if self.display_initialization != "preallocated" or self.eos_token_id is None:
+            raise ValueError("counterfactual corruption requires preallocated strategy")
+        if target_ids.ndim != 2 or target_ids.shape != alternative_ids.shape:
+            raise ValueError("counterfactual targets must have identical canvas shapes")
+        if denoising_steps < 1:
+            raise ValueError("denoising_steps must be positive")
+        rows = torch.arange(target_ids.shape[1], device=target_ids.device)
+        target_eos = target_ids.eq(self.eos_token_id)
+        other_eos = alternative_ids.eq(self.eos_token_id)
+        if not bool((target_eos.sum(1).eq(1) & other_eos.sum(1).eq(1)).all()):
+            raise ValueError("counterfactual references require exactly one EOS each")
+        target_boundary = target_eos.long().argmax(1)
+        other_boundary = other_eos.long().argmax(1)
+        if bool((torch.maximum(target_boundary, other_boundary) >= target_ids.shape[1] - 1).any()):
+            raise ValueError("counterfactual references require a spare provisional EOS slot")
+        active = rows[None, :] <= target_boundary[:, None]
+        other_active = rows[None, :] <= other_boundary[:, None]
+        if bool(((active & target_ids.eq(self.mask_token_id))
+                 | (other_active & alternative_ids.eq(self.mask_token_id))).any()):
+            raise ValueError("counterfactual references must be complete replies")
+        union = active | other_active
+        common = active & other_active & target_ids.eq(alternative_ids)
+        different = union & ~common
+        if not bool(different.any(1).all()):
+            raise ValueError("counterfactual references must differ")
+        noise = self._batch_timesteps(target_ids.shape[0], timestep, target_ids.device)
+        draws = torch.rand(target_ids.shape, generator=generator, device=target_ids.device)
+        hidden = different | ((draws < noise[:, None]) & union)
+        concealed = hidden & active
+        corrupted = torch.full_like(target_ids, self.mask_token_id)
+        revealed = active & ~concealed
+        corrupted[revealed] = target_ids[revealed]
+        eos_hidden = concealed.gather(1, target_boundary[:, None]).squeeze(1)
+        corrupted[eos_hidden, -1] = self.eos_token_id
+        labels = target_ids.clone()
+        labels[~concealed] = -100
+        # Quantize the actual shared-union masked fraction, not one branch's
+        # length. The conditioning scalar is thus symmetric as well.
+        pair_noise = (hidden.sum(1).float() / union.sum(1) * denoising_steps).ceil()
+        pair_noise = pair_noise.clamp(1, denoising_steps) / denoising_steps
+        return DisplayCorruption(
+            token_ids=corrupted, labels=labels,
+            noise=pair_noise[:, None, None].expand(*target_ids.shape, 1),
+            masked=concealed, replaced=torch.zeros_like(concealed),
+        )
+
     def corrupt_display(
         self,
         token_ids: Tensor,
