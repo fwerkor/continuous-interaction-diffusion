@@ -109,7 +109,7 @@ def export_stage_b_checkpoint(
     )
     model = CIDModel(config)
     unified = {f"adapter.{key}": value.contiguous() for key, value in training_state.items()}
-    unified["semantic_embedding_weight"] = semantic["weight"].to(torch.bfloat16).contiguous()
+    unified["semantic_embedding_weight"] = semantic["weight"].contiguous()
     expected = model.state_dict()
     missing = sorted(set(expected) - set(unified))
     unexpected = sorted(set(unified) - set(expected))
