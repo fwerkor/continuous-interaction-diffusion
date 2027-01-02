@@ -3258,6 +3258,35 @@ def _train_stage_b(args: argparse.Namespace) -> None:
             sampling_seed=args.seed, rollout_horizon=args.rollout_horizon,
             max_examples=args.max_examples,
         )
+        native_revision_course = None
+        if not args.native_revision_course and (
+            args.native_revision_course_sha256 or args.native_revision_course_lineage
+            or args.native_revision_course_lineage_sha256
+            or args.native_revision_course_weight != 0.25
+        ):
+            raise ValueError("native revision options require --native-revision-course")
+        if args.native_revision_course:
+            if (args.backbone_protocol != "lfm-native"
+                    or not args.native_revision_course_sha256
+                    or not args.native_revision_course_lineage
+                    or not args.native_revision_course_lineage_sha256):
+                raise ValueError("native revision course requires LFM, SHA256 and lineage manifest")
+            from cid.model.native_revision_course import NativeRevisionCourse
+
+            native_revision_course = NativeRevisionCourse(
+                args.native_revision_course,
+                expected_sha=args.native_revision_course_sha256,
+                training_sha=dataset_manifest.sha256,
+                init_checkpoint=args.init_stage_b_checkpoint,
+                resume=args.resume,
+                lineage_path=args.native_revision_course_lineage,
+                lineage_sha=args.native_revision_course_lineage_sha256,
+                weight=args.native_revision_course_weight,
+            )
+            combined_dataset_sha256 = hashlib.sha256(
+                (f"{combined_dataset_sha256}:{native_revision_course.sha256}:"
+                 f"{native_revision_course.lineage_sha256}:{native_revision_course.weight}").encode()
+            ).hexdigest()
         validate_neural_training_contract(
             dataset_manifest,
             max_argument_slots=adapter_config.max_argument_slots,
@@ -3278,6 +3307,15 @@ def _train_stage_b(args: argparse.Namespace) -> None:
         windows = balance_rollout_windows_by_semantic_task(
             trajectory_rollout_windows(examples, max_horizon=args.rollout_horizon)
         )
+        if native_revision_course is not None:
+            exposures = native_revision_course.exposure_windows(examples)
+            windows = (*windows, *exposures)
+            if rank == 0:
+                print(
+                    f"native revision course auxiliary windows={len(exposures)} "
+                    f"weight={native_revision_course.weight}",
+                    flush=True,
+                )
         language_plan = None
         if mix_data:
             tokenizer = load_cid_tokenizer(args.model)
@@ -3482,6 +3520,7 @@ def _train_stage_b(args: argparse.Namespace) -> None:
             text_encoder=text_encoder,
             display_canvas_slack_max=args.display_canvas_slack_max,
             display_canvas_slack_limit=args.display_canvas_slack_limit,
+            native_revision_course=native_revision_course,
         )
         trainer = CIDTrainer(
             adapter,
@@ -3714,6 +3753,18 @@ def _train_stage_b(args: argparse.Namespace) -> None:
                     "windows_total_in_epoch": current_total_windows,
                     "effective_batch": effective_batch,
                 }
+                if native_revision_course is not None:
+                    record["native_revision_course_sha256"] = native_revision_course.sha256
+                    record["native_revision_course_weight"] = native_revision_course.weight
+                    record["native_revision_course_lineage_sha256"] = (
+                        native_revision_course.lineage_sha256
+                    )
+                    record["native_revision_course_transitions"] = dict(
+                        native_revision_course.counts
+                    )
+                    record["native_revision_course_label_tokens"] = dict(
+                        native_revision_course.label_counts
+                    )
                 with metrics_path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(record, sort_keys=True) + "\n")
                 if rank == 0:
@@ -4952,6 +5003,11 @@ def main() -> None:
         help="run Stage B full-parameter diffusion-backbone training with FSDP FULL_SHARD",
     )
     train_full.add_argument("--data", required=True)
+    train_full.add_argument("--native-revision-course")
+    train_full.add_argument("--native-revision-course-sha256")
+    train_full.add_argument("--native-revision-course-lineage")
+    train_full.add_argument("--native-revision-course-lineage-sha256")
+    train_full.add_argument("--native-revision-course-weight", type=float, default=0.25)
     train_full.add_argument(
         "--language-sft-data",
         help="v1.2 Display-only language JSONL mixed into Stage A/B rollout windows",
