@@ -2964,7 +2964,10 @@ def _stage_b_execution_target(
             raise RuntimeError(
                 "Stage B CUDA full-parameter CID training requires at least three GPU ranks"
             )
-        return "cuda", local_rank, distributed_backend("cuda")
+        # A single local rank has no GPU peers. Gloo provides local collectives
+        # and DCP coordination without a redundant NCCL/NVML communicator.
+        backend = "gloo" if world_size == 1 else distributed_backend("cuda")
+        return "cuda", local_rank, backend
 
     if device_type == "npu":
         if world_size in {2, 3}:
