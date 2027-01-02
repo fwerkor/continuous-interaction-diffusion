@@ -831,7 +831,8 @@ promise a quality improvement.
 
 A separate optional `--native-need-route-index PATH --native-need-route-index-sha256
 SHA --native-need-route-weight WEIGHT` adds independently audited, teacher-state
-one-transition control/Thought exposures. The index is tied to the exact selected
+one-transition control/Thought exposures alongside the enabled Display-only revision
+course; it is not a standalone Need-only training run. The index is tied to the exact selected
 revision lineage/dataset and verifies actual prior receipt and pending source labels
 against existing causal targets. No runtime Thought is mapped to a teacher slot.
 It masks all Display CE and factual answer-span labels, without changing Display

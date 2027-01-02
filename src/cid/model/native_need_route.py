@@ -8,6 +8,7 @@ import math
 from collections import Counter
 from pathlib import Path
 
+from cid.contracts import FreshnessDemand
 from cid.data import DISPLAY_UNKNOWN_MARKER
 from cid.runtime.bindings import canonical_work_key
 
@@ -28,6 +29,7 @@ class NativeNeedRouteIndex:
         ):
             raise ValueError("native Need route index does not match verified training lineage")
         self.weight = weight
+        self.revision_course = revision_course
         self.entries = {}
         self.counts = Counter()
         self.source_labels = Counter()
@@ -74,12 +76,12 @@ class NativeNeedRouteIndex:
         targets.display_answer_position_mask = None
 
     @staticmethod
-    def _verified_receipt_history(example, receipt, history, supervision_step):
+    def _verified_receipt_history(example, receipt, history, source_step):
         if not receipt:
             return False
         scheduled = receipt["scheduled_step"]
         actual = receipt.get("runtime_step", receipt.get("actual_runtime_step"))
-        if actual is None or actual < scheduled or scheduled > supervision_step:
+        if actual is None or not scheduled <= actual <= source_step:
             return False
         matches = [
             b.need_id
@@ -134,6 +136,7 @@ class NativeNeedRouteIndex:
                 and canonical_work_key(b.source, b.arguments) == pending_key
                 and b.first_need_step == supervision_step
                 and b.executable_step == supervision_step
+                and b.owner_cell_id == pending["owner_cell_id"]
             ]
             pending_events = [
                 ev.arrival_step
@@ -141,7 +144,7 @@ class NativeNeedRouteIndex:
                 if canonical_work_key(ev.source, ev.arguments) == pending_key
             ]
             if (
-                not self._verified_receipt_history(example, receipt, history, supervision_step)
+                not self._verified_receipt_history(example, receipt, history, source_step)
                 or len(pending_targets) != 1
                 or not pending_events
                 or min(pending_events) <= supervision_step
@@ -162,14 +165,51 @@ class NativeNeedRouteIndex:
             if e["pending_need"] is not None:
                 raise ValueError("native Need route negative has a pending need")
             if (
-                e["mode"] == "negative_completed_once"
-                and not self._verified_receipt_history(
-                    example, e["receipt"], history, supervision_step
-                )
-                or e["mode"] == "negative_available_unnecessary_teacher"
-                and (history or e["receipt"] is not None)
+                e["target_completed"] is not True
+                or e["target_has_unknown"] is not False
+                or DISPLAY_UNKNOWN_MARKER in target_display
+                or target_display != example.target_display
             ):
-                raise ValueError("native Need route negative observation history mismatch")
+                raise ValueError("native Need route negative requires a complete known answer")
+            if e["mode"] == "negative_completed_once":
+                stable = self.revision_course.entries.get((example.example_id, source_step))
+                source_display = next(
+                    (d.text for d in example.display_targets if d.step == source_step), None
+                )
+                if (
+                    not self._verified_receipt_history(example, e["receipt"], history, source_step)
+                    or len(example.binding_targets) != 1
+                    or example.binding_targets[0].freshness is not FreshnessDemand.ONCE
+                    or len(example.events) != 1
+                    or source_display != target_display
+                    or not stable
+                    or stable["phase"] != "steady"
+                    or stable.get("mode") != "stable-boundary"
+                    or stable.get("final_display_exact") is not True
+                    or stable.get("stable_verified") is not True
+                    or stable.get("receipts") != [e["receipt"]]
+                ):
+                    raise ValueError("native Need route once negative must be verified stable")
+                eos_id = self.revision_course.eos_id
+                visible = stable["raw_ids"][: stable["raw_ids"].index(eos_id)]
+                ref = stable["reference_ids"]
+                if (
+                    not stable["boundary_start"] < len(visible) <= len(ref)
+                    or visible != ref[: len(visible)]
+                    or stable["target_text_sha"]
+                    != hashlib.sha256(target_display.encode()).hexdigest()
+                ):
+                    raise ValueError("native Need route once negative has no known closure")
+            elif (
+                history
+                or e["receipt"] is not None
+                or example.events
+                or example.binding_targets
+                or not example.source_descriptors
+                or example.metadata.get("training_mode") != "tools_available_unnecessary"
+            ):
+                raise ValueError("native Need route unnecessary negative cannot have evidence work")
+
         self.mask_display(targets)
         self.counts[e["mode"]] += 1
         self.source_labels[e["mode"]] += int(source_labels.numel())
