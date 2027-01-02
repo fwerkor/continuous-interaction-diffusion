@@ -97,3 +97,29 @@ the supplied `CIDPolicy`, then immediately evaluates the resulting runtime trace
 the metric contract above. Model-specific initialization still belongs outside the core: a neural
 benchmark harness chooses tokenizer-dependent display IDs, TCT width/capacity, checkpoints, and
 dataset splits before calling `run_replay_case()`.
+
+### Display repetition checks on recorded runs
+
+Use the existing benchmark JSONL, not a reference-answer file:
+
+```bash
+python scripts/score_display_quality.py candidate.jsonl --baseline baseline.jsonl \
+  --mask-id MASK_TOKEN_ID --eos-id EOS_TOKEN_ID --output display-quality.json
+```
+
+Supply the actual tokenizer IDs from each checkpoint (use the baseline-prefixed
+flags when they differ). Token statistics use original Display IDs, stopping
+at EOS and never forming n-grams across holes. Without a MASK ID, only
+explicitly hole-free rows have known token counts. The micro-averaged n-gram
+excess is the number of occurrences beyond the first **within each answer**,
+divided by all observed 4-grams. Short outputs with no 4-grams have no rate.
+Word statistics use case-folded Unicode word tokens; the character view
+removes whitespace and reports whitespace share separately. Compare different
+tokenizers primarily using the text-based views.
+
+Always check empties, punctuation/symbol-only outputs, lengths, accepted task
+metrics, unresolved cells, coverage and convergence alongside repetition. A
+correct literal number or an intentional refrain can repeat. These are
+diagnostics, not a replacement for grading task correctness, English meaning,
+or evidence-driven revisions. Paired comparisons require identical example
+IDs and report changes per case without embedding prompts or answers.
