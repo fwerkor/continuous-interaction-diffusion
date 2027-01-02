@@ -6,6 +6,7 @@ import json
 import math
 import os
 import random
+import re
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
@@ -57,6 +58,7 @@ from cid.model.allocation import (
 )
 from cid.model.diffusion import (
     CIDDiffusionScheduler,
+    DisplayCorruption,
     denoising_noise_level,
     denoising_reveal_fraction,
 )
@@ -4641,6 +4643,26 @@ class ILLaDATrajectoryTensorizer:
             )
             eos = batch.thought_ids.eq(self.adapter.eos_token_id)
             targets.thought_labels.masked_fill_(eos.cumsum(-1) - eos.long() > 0, -100)
+        if (
+            self.adapter.config.backbone_protocol == "cid-ordered"
+            and rollout_state is None and source_step >= 0
+            and source_display == target_display
+            and supervision_step == target_step
+            and example.metadata.get("task_kind") == "evidence_counterfactual"
+            and DISPLAY_UNKNOWN_MARKER not in target_display
+        ):
+            # Preserve real drafts and rollout states. For a subset of verified
+            # stable teacher pairs whose value is still present in the actual
+            # unmasked cognitive input, build identical visible Display contexts.
+            contrast = self._ordered_steady_counterfactual(
+                example, source_step, supervision_step, target_display,
+                batch, current, target_display_ids, timestep_tensor,
+                generator=generator, denoising_steps=rollout_denoising_steps,
+            )
+            if contrast is not None:
+                batch.display_ids = contrast.token_ids
+                batch.display_noise = contrast.noise.to(dtype=dtype)
+                targets.display_ids = contrast.labels
         if language_only:
             targets.display_only_mask = torch.ones(1, device=device, dtype=torch.bool)
             targets.display_answer_ids = None
@@ -4666,6 +4688,112 @@ class ILLaDATrajectoryTensorizer:
             display_revision_controller=(
                 None if rollout_state is None else rollout_state.display_revision_controller
             ),
+        )
+
+    def _ordered_steady_counterfactual(
+        self,
+        example: TrajectoryExample,
+        source_step: int,
+        supervision_step: int,
+        target_display: str,
+        batch: CIDTensorBatch,
+        current: tuple[ThoughtTarget, ...],
+        target_ids: Tensor,
+        timestep: Tensor,
+        *,
+        generator: torch.Generator | None,
+        denoising_steps: int,
+    ) -> DisplayCorruption | None:
+        """Conservative verified-integer fixture augmentation, not a new target.
+
+        A complete pair annotation alone is insufficient: the known value must
+        be in the actual ordered percept route or surviving eligible Thought
+        tokens. Do not hide the only remaining memory of an observed result.
+        """
+        metadata = example.metadata
+        if metadata.get("native_full_display_verified") is not True:
+            return None
+        reviewer = metadata.get("native_full_display_reviewer")
+        own = metadata.get("native_full_display_by_step", {})
+        pairs = metadata.get("native_counterfactual_by_step", {})
+        if not isinstance(reviewer, str) or not reviewer.strip():
+            return None
+        if not isinstance(own, dict) or not isinstance(pairs, dict):
+            return None
+        alternative = pairs.get(str(supervision_step))
+        if (
+            own.get(str(supervision_step)) != target_display
+            or not isinstance(alternative, str) or not alternative.strip()
+            or alternative == target_display or DISPLAY_UNKNOWN_MARKER in alternative
+            or "[/Answer]" in alternative
+        ):
+            return None
+        if len(example.events) != 1:
+            return None
+        event = example.events[0]
+        if event.arrival_step > source_step or not isinstance(event.value, Mapping):
+            return None
+        literal = event.value.get("value")
+        if type(literal) is not int:
+            return None
+        pattern = re.compile(r"(?<!\w)" + re.escape(str(literal)) + r"(?!\w)")
+        own_matches = list(pattern.finditer(target_display))
+        if len(own_matches) != 1:
+            return None
+        match = own_matches[0]
+        prefix, suffix = target_display[:match.start()], target_display[match.end():]
+        if not alternative.startswith(prefix) or not alternative.endswith(suffix):
+            return None
+        end = len(alternative) - len(suffix)
+        other_literal = alternative[len(prefix):end]
+        if not re.fullmatch(r"-?\d+", other_literal) or int(other_literal) == literal:
+            return None
+        own_literal_ids = self._encode_display_text(str(literal)).flatten()
+        other_literal_ids = self._encode_display_text(other_literal).flatten()
+        # Equal tokenized literal widths preserve matched Thought corruption
+        # geometry; differing reply lengths are still handled by the scheduler.
+        if not own_literal_ids.numel() or own_literal_ids.numel() != other_literal_ids.numel():
+            return None
+        def contains(rows: Tensor) -> bool:
+            size = int(own_literal_ids.numel())
+            return bool(
+                rows.numel() and rows.shape[-1] >= size
+                and rows.unfold(-1, size, 1).eq(own_literal_ids).all(-1).any()
+            )
+        reachable = False
+        if batch.percept_ids is not None and batch.percept_display_mask is not None:
+            addressed = batch.percept_display_mask[0].any(0)
+            reachable = contains(batch.percept_ids[0, addressed])
+        if not reachable and batch.thought_ids is not None:
+            slots = [
+                cell.slot for cell in current
+                if pattern.search(cell.semantic_text)
+                and (cell.roles.get(CognitiveRole.PERCEPT, 0.0) > 0
+                     or cell.roles.get(CognitiveRole.CONCLUSION, 0.0) > 0)
+            ]
+            if slots:
+                reachable = contains(batch.thought_ids[0, slots])
+        if not reachable:
+            return None
+        alternative_ids = self._encode_display_text(alternative)
+        width = int(alternative_ids.shape[1])
+        target_width = int(target_ids.eq(self.adapter.eos_token_id).long().argmax(1).item())
+        # Both complete targets need identical bucket geometry and a spare EOS
+        # position. No enlarged canvas or padding leak on one side only.
+        granularity = max(1, self.display_canvas_tokens)
+        if (
+            (width + granularity) // granularity != (target_width + granularity) // granularity
+            or max(width, target_width) + 2 > target_ids.shape[1]
+        ):
+            return None
+        if float(torch.rand((), device=target_ids.device, generator=generator)) >= 0.5:
+            return None  # retain genuine normal steady-state examples
+        counterfactual_ids = torch.full_like(target_ids, self.adapter.mask_token_id)
+        counterfactual_ids[:, :width] = alternative_ids
+        counterfactual_ids[:, width] = self.adapter.eos_token_id
+        return self.scheduler.corrupt_preallocated_counterfactual(
+            target_ids, counterfactual_ids, timestep,
+            denoising_steps=denoising_steps, generator=generator,
         )
 
     @staticmethod
