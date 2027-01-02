@@ -950,7 +950,9 @@ class CIDTrainer:
             self.tensorizer.tensorize(
                 example,
                 source_step,
-                timestep=self._sample_timestep(),
+                timestep=self._sample_timestep(
+                    language_sft=bool(example.metadata.get("cid_language_sft")),
+                ),
                 generator=self.generator,
             )
             for example, source_step in transitions
@@ -1214,7 +1216,7 @@ class CIDTrainer:
                         self.tensorizer.tensorize(
                             window.example,
                             window.source_steps[offset],
-                            timestep=self._sample_timestep(),
+                            timestep=self._sample_timestep(language_sft=window.is_language_sft),
                             generator=self.generator,
                             rollout_state=None,
                             rollout_denoising_steps=self.config.rollout_denoising_steps,
@@ -1334,7 +1336,7 @@ class CIDTrainer:
                 chunk_windows = windows[start:stop]
                 samples: list[CIDTrainingStep] = []
                 for index, window in enumerate(chunk_windows, start=start):
-                    timestep = self._sample_timestep()
+                    timestep = self._sample_timestep(language_sft=window.is_language_sft)
                     use_rollout = use_rollout_flags[index] and not failed_rollout_rows[index]
                     if failed_rollout_rows[index]:
                         sample_mask[index] = False
@@ -2356,7 +2358,7 @@ class CIDTrainer:
                         advance_state = list(advance_state)
                         samples: list[CIDTrainingStep] = []
                         for index, window in enumerate(microbatch):
-                            timestep = self._sample_timestep()
+                            timestep = self._sample_timestep(language_sft=window.is_language_sft)
                             use_rollout = (
                                 use_rollout_flags[index] and not failed_rollout_rows[index]
                             )
@@ -3588,12 +3590,22 @@ class CIDTrainer:
             scale = 1.0
         return self.config.learning_rate * scale
 
-    def _sample_timestep(self) -> float:
+    def _sample_timestep(self, *, language_sft: bool = False) -> float:
         if self.config.timestep_min == self.config.timestep_max:
             return self.config.timestep_min
-        value = torch.rand((), device=self.generator.device, generator=self.generator)
+        value = float(torch.rand((), device=self.generator.device, generator=self.generator))
+        if (
+            language_sft
+            and self.adapter.config.backbone_protocol == "cid-ordered"
+            and self.config.timestep_max == 1.0
+        ):
+            # Half the independent language windows start in the same fully
+            # unresolved state as runtime; the rest preserve uniform masking.
+            if value < 0.5:
+                return 1.0
+            value = (value - 0.5) * 2.0
         span = self.config.timestep_max - self.config.timestep_min
-        return self.config.timestep_min + float(value) * span
+        return self.config.timestep_min + value * span
 
 
 def load_cid_adapter_checkpoint(
@@ -4358,7 +4370,9 @@ class ILLaDATrajectoryTensorizer:
             noise_level = (
                 float(rollout_display_noise_level)
                 if rollout_state is not None
-                else 1.0 if source_step == -1 else timestep
+                else 1.0 if source_step == -1 and not (
+                    language_only and self.adapter.config.backbone_protocol == "cid-ordered"
+                ) else timestep
             )
             display_noise = torch.full_like(display_noise, noise_level)
 
