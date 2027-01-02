@@ -99,8 +99,9 @@ non-streamable scheduled sources with explicit dynamic and versioned descriptors
 read-only current-value services. A read waits until the first observation for its exact argument key becomes due, then returns
 the latest due value on **every** read (including after the last event). Snapshots always expose
 the existing version probe interface. For this mode,
-version labels must be provided, and a version cannot identify different values
-for one canonical argument key. Incompatible schedules raise a configuration error
+nonempty string version labels must be provided, and a version cannot identify different values
+for one canonical argument key (compare canonical JSON, preserving value types).
+Incompatible schedules raise a configuration error
 instead of choosing a different protocol from future labels; duplicate observations
 of the same value/version are legal. Unknown argument keys still have
 no available observation and obey the runtime deadline. Streamable descriptors retain

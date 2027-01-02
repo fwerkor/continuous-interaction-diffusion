@@ -596,6 +596,7 @@ async def test_snapshot_version_contract_is_explicit_not_future_conditioned():
     for future_version, future_value, valid in [
         ("v2", {"n": 2}, True), ("v1", {"n": 1}, True),
         (None, {"n": 2}, False), ("v1", {"n": 2}, False),
+        ("", {"n": 2}, False), (3, {"n": 2}, False),
     ]:
         example = TrajectoryExample(
             example_id="version-contract", prompt="Counter", target_display="2",
@@ -612,6 +613,8 @@ async def test_snapshot_version_contract_is_explicit_not_future_conditioned():
             continue
         source = build_replay_registry(example, replay_source_mode="snapshot").get("counter")
         assert isinstance(source, VersionAwareSource)
+        # The schedule and returned snapshots must remain independent from mutable callers.
+        example.events[0].value["n"] = 888
         source.on_runtime_step(2)
         observed = await source.read({})
         assert observed.value == {"n": 1} and await source.version({}) == "v1"
@@ -666,3 +669,22 @@ async def test_snapshot_flag_does_not_change_static_or_unversioned_sources():
         assert not task.done()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+def test_snapshot_reused_version_validates_json_types_not_python_equality():
+    import pytest
+
+    def fixture(future):
+        return TrajectoryExample(
+            example_id="typed-json", prompt="value", target_display="true",
+            source_descriptors=({"name": "counter", "description": "counter",
+                                 "dynamic": True, "versioned": True},),
+            events=(ExternalEvent("counter", {"a": [True], "b": 2}, 2, version="1"),
+                    ExternalEvent("counter", future, 4, version="1")),
+        )
+
+    build_replay_registry(fixture({"b": 2, "a": [True]}), replay_source_mode="snapshot")
+    conflict = fixture({"a": [1], "b": 2})
+    build_replay_registry(conflict)
+    with pytest.raises(ValueError, match="reused for different values"):
+        build_replay_registry(conflict, replay_source_mode="snapshot")

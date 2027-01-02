@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
 import math
 import re
 import time
@@ -172,6 +173,9 @@ class ScheduledReplaySource(_StepScheduledReplaySource):
 class SnapshotReplaySource(_StepScheduledReplaySource):
     """Opt-in simulation of a current-value service, not an event cursor."""
 
+    def __init__(self, descriptor: SourceDescriptor, events: tuple[ExternalEvent, ...]) -> None:
+        super().__init__(descriptor, deepcopy(events))
+
     async def read(self, arguments: Mapping[str, Any]) -> Observation:
         work_key = canonical_work_key(self.descriptor.name, arguments)
         events = self._events.get(work_key, ())
@@ -212,14 +216,17 @@ def _scheduled_replay_source(
     # The protocol capability is declared, never inferred differently from a
     # trajectory's future labels. Reject incompatible datasets as configuration
     # errors rather than varying pre-arrival behavior for otherwise equal prefixes.
-    versions_by_key: dict[str, dict[str, Any]] = defaultdict(dict)
+    versions_by_key: dict[str, dict[str, str]] = defaultdict(dict)
     for event in events:
         versions = versions_by_key[canonical_work_key(event.source, event.arguments)]
-        if event.version is None:
-            raise ValueError("snapshot replay requires explicit version labels")
-        if event.version in versions and versions[event.version] != event.value:
+        if not isinstance(event.version, str) or not event.version.strip():
+            raise ValueError("snapshot replay requires nonempty string version labels")
+        # Canonical JSON retains types (unlike Python True == 1) and ignores key order.
+        encoded_value = json.dumps(event.value, sort_keys=True, separators=(",", ":"),
+                                   allow_nan=False)
+        if event.version in versions and versions[event.version] != encoded_value:
             raise ValueError("snapshot replay version reused for different values")
-        versions[event.version] = event.value
+        versions[event.version] = encoded_value
     return VersionedSnapshotReplaySource(descriptor, events)
 
 
