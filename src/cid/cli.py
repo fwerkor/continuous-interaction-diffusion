@@ -3162,7 +3162,9 @@ def _train_stage_b(args: argparse.Namespace) -> None:
     model_type = backbone_model_type(args.model)
     allow_single_cuda = bool(getattr(args, "allow_single_compact_cuda", False))
     if allow_single_cuda and model_type != "lfm2":
-        raise RuntimeError("--allow-single-compact-cuda is supported only for the compact LFM2 backbone")
+        raise RuntimeError(
+            "--allow-single-compact-cuda is supported only for the compact LFM2 backbone"
+        )
     device_type, device_index, backend = _stage_b_execution_target(
         args.device,
         cuda_available=torch_device_available(torch, "cuda"),
