@@ -82,6 +82,7 @@ async def run_neural_benchmark_case(
     runtime_config: RuntimeConfig | None = None,
     max_steps: int | None = None,
     seed: int = 0,
+    replay_source_mode: str = "scheduled-events",
 ) -> NeuralBenchmarkCaseResult:
     encoder = text_encoder or ILLaDATextEncoder(adapter, tokenizer)
     tensorizer = ILLaDAContextTensorizer(
@@ -138,6 +139,7 @@ async def run_neural_benchmark_case(
         display=display,
         expected_display_ids=expected_ids,
         runtime_config=effective_runtime_config,
+        replay_source_mode=replay_source_mode,
     )
     final_ids = tuple(int(token) for token in replay.runtime.display.visible_token_ids)
     final_text = tokenizer.decode(list(final_ids), skip_special_tokens=True)

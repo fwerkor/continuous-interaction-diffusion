@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
 import math
 import re
 import time
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from tokenize import TokenError
 from typing import Any
@@ -96,8 +98,8 @@ def display_exact_match(prediction: str, reference: str) -> bool:
     )
 
 
-class ScheduledReplaySource:
-    """Read-only dataset source whose versions become visible on exact CID runtime steps."""
+class _StepScheduledReplaySource:
+    """Step-exact immutable event schedule shared by replay protocols."""
 
     def __init__(
         self,
@@ -135,6 +137,9 @@ class ScheduledReplaySource:
         )
         return min(candidates) if candidates else None
 
+class ScheduledReplaySource(_StepScheduledReplaySource):
+    """Historical event-consuming replay; later reads wait for a new event."""
+
     def current_runtime_version(self, arguments: Mapping[str, Any]) -> str | None:
         work_key = canonical_work_key(self.descriptor.name, arguments)
         due = tuple(
@@ -163,6 +168,66 @@ class ScheduledReplaySource:
                 )
             wake = self._wake
             await wake.wait()
+
+
+class SnapshotReplaySource(_StepScheduledReplaySource):
+    """Opt-in simulation of a current-value service, not an event cursor."""
+
+    def __init__(self, descriptor: SourceDescriptor, events: tuple[ExternalEvent, ...]) -> None:
+        super().__init__(descriptor, deepcopy(events))
+
+    async def read(self, arguments: Mapping[str, Any]) -> Observation:
+        work_key = canonical_work_key(self.descriptor.name, arguments)
+        events = self._events.get(work_key, ())
+        while True:
+            due = [event for event in events if event.arrival_step <= self._step]
+            if due:
+                event = due[-1]
+                return Observation(
+                    value=deepcopy(event.value),
+                    version=event.version,
+                    provenance=event.provenance or f"replay:{self.descriptor.name}",
+                    observed_at=time.monotonic(),
+                )
+            wake = self._wake
+            await wake.wait()
+
+
+class VersionedSnapshotReplaySource(SnapshotReplaySource):
+    """Expose the same immediate version probe as VersionedMemorySource."""
+
+    def current_runtime_version(self, arguments: Mapping[str, Any]) -> str | None:
+        work_key = canonical_work_key(self.descriptor.name, arguments)
+        due = [
+            event for event in self._events.get(work_key, ()) if event.arrival_step <= self._step
+        ]
+        return due[-1].version if due else None
+
+    async def version(self, arguments: Mapping[str, Any]) -> str | None:
+        return self.current_runtime_version(arguments)
+
+
+def _scheduled_replay_source(
+    descriptor: SourceDescriptor, events: tuple[ExternalEvent, ...], mode: str
+) -> _StepScheduledReplaySource:
+    if (mode == "scheduled-events" or descriptor.streamable
+            or not descriptor.dynamic or not descriptor.versioned):
+        return ScheduledReplaySource(descriptor, events)
+    # The protocol capability is declared, never inferred differently from a
+    # trajectory's future labels. Reject incompatible datasets as configuration
+    # errors rather than varying pre-arrival behavior for otherwise equal prefixes.
+    versions_by_key: dict[str, dict[str, str]] = defaultdict(dict)
+    for event in events:
+        versions = versions_by_key[canonical_work_key(event.source, event.arguments)]
+        if not isinstance(event.version, str) or not event.version.strip():
+            raise ValueError("snapshot replay requires nonempty string version labels")
+        # Canonical JSON retains types (unlike Python True == 1) and ignores key order.
+        encoded_value = json.dumps(event.value, sort_keys=True, separators=(",", ":"),
+                                   allow_nan=False)
+        if event.version in versions and versions[event.version] != encoded_value:
+            raise ValueError("snapshot replay version reused for different values")
+        versions[event.version] = encoded_value
+    return VersionedSnapshotReplaySource(descriptor, events)
 
 
 _WORKSPACE_TOKEN = re.compile(r"[\w]+", re.UNICODE)
@@ -758,7 +823,11 @@ class DeterministicSymbolicMathSource(_StepDelayedSource):
         )
 
 
-def build_replay_registry(example: TrajectoryExample) -> SourceRegistry:
+def build_replay_registry(
+    example: TrajectoryExample, *, replay_source_mode: str = "scheduled-events"
+) -> SourceRegistry:
+    if replay_source_mode not in {"scheduled-events", "snapshot"}:
+        raise ValueError("unknown replay source mode")
     registry = SourceRegistry()
     events_by_source: dict[str, list[ExternalEvent]] = defaultdict(list)
     for event in example.events:
@@ -800,9 +869,10 @@ def build_replay_registry(example: TrajectoryExample) -> SourceRegistry:
                 latency_steps=workspace_latency_steps,
             )
         else:
-            source = ScheduledReplaySource(
+            source = _scheduled_replay_source(
                 descriptor,
                 tuple(events_by_source.get(descriptor.name, ())),
+                replay_source_mode,
             )
         registry.register(source)
     return registry
@@ -816,10 +886,13 @@ async def run_replay_case(
     display: DisplayCanvas,
     expected_display_ids: tuple[int, ...] | None = None,
     runtime_config: RuntimeConfig | None = None,
+    replay_source_mode: str = "scheduled-events",
 ) -> ReplayEvaluationResult:
     max_event_step = max((event.arrival_step for event in example.events), default=0)
     config = runtime_config or RuntimeConfig(max_steps=max(16, max_event_step + 8))
-    runtime = CIDRuntime(build_replay_registry(example), config)
+    runtime = CIDRuntime(
+        build_replay_registry(example, replay_source_mode=replay_source_mode), config
+    )
     facts = tuple(
         FactItem(
             key=str(key),
